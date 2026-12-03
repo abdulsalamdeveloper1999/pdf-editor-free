@@ -1,0 +1,843 @@
+// True redaction: whatever lies under a redaction box is taken out of the file,
+// not covered. Glyphs are cut out of the text operators (their advance is kept
+// as a TJ gap, so the rest of the line stays put), image pixels are blackened
+// in the image data itself, inline images and annotations in the box are
+// deleted, and a black box is drawn on top. savePdf then drops the old objects.
+//
+// Anything we cannot take out exactly fails its box instead of saving a file
+// that only looks redacted.
+//
+// ponytail: vector paths and shadings under a box stay in the file (hidden by
+// the black box), and so do marked-content /ActualText inside page streams
+// and text or images painted through a tiling pattern (rare: patterns are
+// usually decoration).
+// Text stored outside pages (bookmarks, metadata...) is scrubbed by
+// scrubStrings when the redaction is by search text.
+import {
+  PDFArray,
+  PDFDict,
+  PDFDocument,
+  PDFObjectCopier,
+  PDFName,
+  PDFNumber,
+  PDFRawStream,
+  PDFRef,
+  PDFHexString,
+  PDFString,
+  decodePDFRawStream,
+  rgb,
+} from "pdf-lib";
+import {
+  buildMap,
+  fontDict,
+  skipInlineImage,
+  strBytes,
+  toHex,
+  tokenize,
+  widthLookup,
+} from "./rewrite.js";
+import { countMatches, replaceMatches } from "./text.js";
+
+/* ---------- matrices: [a b c d e f], points are row vectors ---------- */
+
+const ID = [1, 0, 0, 1, 0, 0];
+const mul = (m, n) => [
+  m[0] * n[0] + m[1] * n[2],
+  m[0] * n[1] + m[1] * n[3],
+  m[2] * n[0] + m[3] * n[2],
+  m[2] * n[1] + m[3] * n[3],
+  m[4] * n[0] + m[5] * n[2] + n[4],
+  m[4] * n[1] + m[5] * n[3] + n[5],
+];
+const inv = (m) => {
+  const det = m[0] * m[3] - m[1] * m[2];
+  if (Math.abs(det) < 1e-12) return null;
+  return [
+    m[3] / det,
+    -m[1] / det,
+    -m[2] / det,
+    m[0] / det,
+    (m[2] * m[5] - m[3] * m[4]) / det,
+    (m[1] * m[4] - m[0] * m[5]) / det,
+  ];
+};
+// bounding box of rectangle [x0,y0,x1,y1] after transform m
+const mapRect = (m, x0, y0, x1, y1) => {
+  const xs = [];
+  const ys = [];
+  for (const [x, y] of [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]) {
+    xs.push(x * m[0] + y * m[2] + m[4]);
+    ys.push(x * m[1] + y * m[3] + m[5]);
+  }
+  return {
+    left: Math.min(...xs),
+    right: Math.max(...xs),
+    bottom: Math.min(...ys),
+    top: Math.max(...ys),
+  };
+};
+const meets = (a, b) =>
+  a.left < b.right && b.left < a.right && a.bottom < b.top && b.bottom < a.top;
+
+/* ---------- fonts: advance width per character code ---------- */
+
+function metricsOf(dict) {
+  const sub = dict.get(PDFName.of("Subtype"))?.toString();
+  if (sub === "/Type3") return null; // glyph space is the font's own matrix
+  const twoByte = sub === "/Type0";
+  // only Identity-H keeps codes at two bytes and the advance horizontal
+  if (twoByte && dict.get(PDFName.of("Encoding"))?.toString() !== "/Identity-H")
+    return null;
+  const width = widthLookup(dict, twoByte);
+  if (!width) return null;
+  let map = null;
+  try {
+    map = buildMap(dict); // only needed for the standard 14 (width by glyph name)
+  } catch {
+    map = null;
+  }
+  return {
+    twoByte,
+    char: (code) => map?.char(code),
+    width: (code) => {
+      const w = width(code, map?.char(code) ?? "");
+      return Number.isFinite(w) ? w : null;
+    },
+  };
+}
+
+/* ---------- one content stream ---------- */
+
+// Returns { bytes (null if unchanged), failed: Set(box id) }. Form XObjects and
+// images it draws are queued on `todo` with the boxes in their own space.
+// onGlyph(char, box), if given, sees every glyph it can place, in user space
+// of the stream (ctm0 maps that to the page).
+function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph } = {}) {
+  const toks = tokenize(bytes);
+  const cuts = []; // { start, end, src }
+  const failed = new Set();
+  const fail = (hits) => hits.forEach((b) => failed.add(b.id));
+
+  let gs = { ctm: ctm0, font: null, size: 0, tc: 0, tw: 0, th: 1, tl: 0, rise: 0 };
+  const stack = [];
+  let tm = ID;
+  let tlm = ID;
+  let lost = false; // a run with unknown widths left the text position unknown
+  let operands = [];
+  const arrays = [];
+  let inlineStart = -1;
+
+  const metrics = (name) => {
+    const dict = fontDict(resources, name);
+    if (!dict) return null;
+    if (!fontCache.has(dict)) fontCache.set(dict, metricsOf(dict));
+    return fontCache.get(dict);
+  };
+  const td = (x, y) => {
+    tlm = mul([1, 0, 0, 1, x, y], tlm);
+    tm = tlm;
+    lost = false;
+  };
+  // text space rect -> user space box
+  const textBox = (x0, y0, x1, y1) =>
+    mapRect(mul(tm, gs.ctm), x0, y0, x1, y1);
+  const hitsOf = (box) => boxes.filter((b) => meets(b, box));
+  // descender to ascender; a full em would reach into the next line at
+  // ordinary leading, and a search box would cut it
+  const glyphBox = (w) =>
+    textBox(0, gs.rise - 0.2 * gs.size, w, gs.rise + 0.8 * gs.size);
+
+  const show = (tok, kind, elems, start, lead) => {
+    const m = metrics(gs.font);
+    const step = m?.twoByte ? 2 : 1;
+    const out = []; // strings (byte arrays) and numbers, the new TJ array
+    let changed = false;
+    const push = (x) => {
+      const last = out[out.length - 1];
+      if (typeof x === "number" && typeof last === "number")
+        out[out.length - 1] = last + x;
+      else out.push(x);
+    };
+    for (const el of elems) {
+      if (el.num !== undefined) {
+        push(el.num);
+        tm = mul([1, 0, 0, 1, (-el.num / 1000) * gs.size * gs.th, 0], tm);
+        continue;
+      }
+      if (!m || lost) {
+        // can't place these glyphs: any box on this line might cover them
+        const hits = hitsOf(textBox(-1e5, gs.rise - 0.25 * gs.size, 1e5, gs.rise + gs.size));
+        if (hits.length) fail(hits);
+        lost = true;
+        push(el.bytes);
+        continue;
+      }
+      let run = [];
+      for (let i = 0; i + step <= el.bytes.length; i += step) {
+        const code = step === 2 ? (el.bytes[i] << 8) | el.bytes[i + 1] : el.bytes[i];
+        const w = m.width(code);
+        const space = step === 1 && code === 32 ? gs.tw : 0;
+        if (w == null) {
+          const hits = hitsOf(textBox(-1e5, gs.rise - 0.25 * gs.size, 1e5, gs.rise + gs.size));
+          if (hits.length) fail(hits);
+          lost = true;
+          run.push(...el.bytes.subarray(i, i + step));
+          continue;
+        }
+        const ink = (w / 1000) * gs.size * gs.th;
+        const adv = ((w / 1000) * gs.size + gs.tc + space) * gs.th;
+        // a zero-width glyph (an accent) still draws ink around its origin
+        const reach = Math.abs(ink) < 0.05 * gs.size ? 0.3 * gs.size * gs.th : ink;
+        if (onGlyph && !lost && gs.size) onGlyph(m.char(code) ?? "\uFFFD", glyphBox(ink));
+        if (!lost && gs.size && hitsOf(glyphBox(reach)).length) {
+          if (run.length) push(Uint8Array.from(run));
+          run = [];
+          push((-adv / gs.th / gs.size) * 1000); // same advance, no glyph
+          changed = true;
+        } else run.push(...el.bytes.subarray(i, i + step));
+        if (!lost) tm = mul([1, 0, 0, 1, adv, 0], tm);
+      }
+      if (run.length) push(Uint8Array.from(run));
+    }
+    if (!changed) return;
+    const arr = out
+      .map((x) => (typeof x === "number" ? String(+x.toFixed(3)) : toHex(x)))
+      .join(" ");
+    const pre =
+      kind === '"' ? `${lead[0]} Tw ${lead[1]} Tc T* ` : kind === "'" ? "T* " : "";
+    cuts.push({ start, end: tok.e, src: `${pre}[${arr}] TJ` });
+  };
+
+  for (const tk of toks) {
+    if (tk.t === "[") {
+      arrays.push({ prev: operands, s: tk.s });
+      operands = [];
+      continue;
+    }
+    if (tk.t === "]") {
+      const items = operands;
+      const open = arrays.pop();
+      operands = open?.prev ?? [];
+      operands.push({ t: "arr", items, s: open?.s ?? tk.s });
+      continue;
+    }
+    if (tk.t !== "op") {
+      operands.push(tk);
+      continue;
+    }
+    const n = (k) => operands[operands.length - k]?.v ?? 0;
+    switch (tk.v) {
+      case "q":
+        stack.push(gs);
+        gs = { ...gs };
+        break;
+      case "Q":
+        gs = stack.pop() ?? gs;
+        break;
+      case "cm":
+        gs.ctm = mul([n(6), n(5), n(4), n(3), n(2), n(1)], gs.ctm);
+        break;
+      case "BT":
+        tm = tlm = ID;
+        lost = false;
+        break;
+      case "Tf":
+        gs.font = operands[operands.length - 2]?.v ?? gs.font;
+        gs.size = n(1);
+        break;
+      case "Tc":
+        gs.tc = n(1);
+        break;
+      case "Tw":
+        gs.tw = n(1);
+        break;
+      case "Tz":
+        gs.th = n(1) / 100;
+        break;
+      case "TL":
+        gs.tl = n(1);
+        break;
+      case "Ts":
+        gs.rise = n(1);
+        break;
+      case "Td":
+        td(n(2), n(1));
+        break;
+      case "TD":
+        gs.tl = -n(1);
+        td(n(2), n(1));
+        break;
+      case "Tm":
+        tm = tlm = [n(6), n(5), n(4), n(3), n(2), n(1)];
+        lost = false;
+        break;
+      case "T*":
+        td(0, -gs.tl);
+        break;
+      case "Tj":
+      case "'":
+      case '"':
+      case "TJ": {
+        const last = operands[operands.length - 1];
+        let lead = null;
+        if (tk.v === '"') {
+          lead = [n(3), n(2)];
+          gs.tw = lead[0];
+          gs.tc = lead[1];
+        }
+        if (tk.v !== "Tj" && tk.v !== "TJ") td(0, -gs.tl);
+        const toElem = (x) =>
+          x.t === "str" ? { bytes: strBytes(bytes, x) } : { num: x.v ?? 0 };
+        const elems =
+          last?.t === "arr" ? last.items.map(toElem) : last?.t === "str" ? [toElem(last)] : [];
+        const start = tk.v === '"' ? operands[operands.length - 3]?.s : last?.s;
+        if (start != null) show(tk, tk.v, elems, start, lead);
+        break;
+      }
+      case "Do": {
+        const name = operands[operands.length - 1]?.v;
+        const xobjs = resources?.lookupMaybe?.(PDFName.of("XObject"), PDFDict);
+        const ref = name && xobjs?.get(PDFName.of(name));
+        const xo = ref instanceof PDFRef ? xobjs.context.lookup(ref) : null;
+        if (!(xo instanceof PDFRawStream)) break;
+        const sub = xo.dict.get(PDFName.of("Subtype"))?.toString();
+        let ctm = gs.ctm;
+        let area = mapRect(ctm, 0, 0, 1, 1);
+        if (sub === "/Form") {
+          const mx = xo.dict.lookupMaybe(PDFName.of("Matrix"), PDFArray);
+          if (mx) ctm = mul(mx.asArray().map((v) => v.asNumber?.() ?? 0), ctm);
+          const bb = xo.dict.lookupMaybe(PDFName.of("BBox"), PDFArray);
+          const [x0, y0, x1, y1] = bb ? bb.asArray().map((v) => v.asNumber?.() ?? 0) : [-1e5, -1e5, 1e5, 1e5];
+          area = mapRect(ctm, x0, y0, x1, y1);
+        } else if (sub !== "/Image") break;
+        const hits = hitsOf(area);
+        const back = inv(ctm);
+        if (!hits.length || !back) break;
+        // the boxes in the XObject's own space
+        const local = hits.map((b) => ({ ...mapRect(back, b.left, b.bottom, b.right, b.top), id: b.id }));
+        todo.add(ref, xo, sub, local, xo.dict.lookupMaybe(PDFName.of("Resources"), PDFDict) ?? resources, ctm);
+        break;
+      }
+      case "BI":
+        inlineStart = tk.s;
+        break;
+      case "ID": {
+        const end = skipInlineImage(bytes, tk.e);
+        if (inlineStart >= 0 && hitsOf(mapRect(gs.ctm, 0, 0, 1, 1)).length)
+          cuts.push({ start: inlineStart, end, src: "" }); // the whole image goes
+        inlineStart = -1;
+        break;
+      }
+      default:
+    }
+    operands = [];
+  }
+
+  if (!cuts.length) return { bytes: null, failed };
+  cuts.sort((a, b) => a.start - b.start);
+  const parts = [];
+  let at = 0;
+  for (const c of cuts) {
+    parts.push(bytes.subarray(at, c.start), Uint8Array.from(c.src, (ch) => ch.charCodeAt(0)));
+    at = c.end;
+  }
+  parts.push(bytes.subarray(at));
+  const out = new Uint8Array(parts.reduce((k, p) => k + p.length, 0));
+  let p = 0;
+  for (const part of parts) {
+    out.set(part, p);
+    p += part.length;
+  }
+  return { bytes: out, failed };
+}
+
+/* ---------- images ---------- */
+
+// Colour components per sample, for the colour spaces an image can use.
+function components(ctx, cs, mask) {
+  if (mask) return 1;
+  const name = cs instanceof PDFArray ? cs.lookup(0)?.toString() : cs?.toString();
+  const n = { "/DeviceGray": 1, "/CalGray": 1, "/Indexed": 1, "/Separation": 1, "/DeviceRGB": 3, "/CalRGB": 3, "/Lab": 3, "/DeviceCMYK": 4 }[name];
+  if (n) return n;
+  if (name === "/ICCBased") return ctx.lookup(cs.get(1))?.dict?.lookupMaybe(PDFName.of("N"), PDFNumber)?.asNumber();
+  if (name === "/DeviceN") return cs.lookup(1, PDFArray)?.size();
+  return undefined;
+}
+
+// Undoes PNG predictors (Predictor >= 10) row by row; TIFF (2) returns null.
+function unpredict(data, parms, W) {
+  const pred = parms?.lookupMaybe(PDFName.of("Predictor"), PDFNumber)?.asNumber() ?? 1;
+  if (pred === 1) return data;
+  if (pred < 10) return null;
+  const get = (k, d) => parms.lookupMaybe(PDFName.of(k), PDFNumber)?.asNumber() ?? d;
+  const bpp = Math.max(1, Math.ceil((get("Colors", 1) * get("BitsPerComponent", 8)) / 8));
+  const row = Math.ceil((get("Columns", W) * get("Colors", 1) * get("BitsPerComponent", 8)) / 8);
+  const rows = Math.floor(data.length / (row + 1));
+  const out = new Uint8Array(rows * row);
+  for (let y = 0; y < rows; y++) {
+    const type = data[y * (row + 1)];
+    const src = y * (row + 1) + 1;
+    for (let i = 0; i < row; i++) {
+      const a = i >= bpp ? out[y * row + i - bpp] : 0;
+      const b = y ? out[(y - 1) * row + i] : 0;
+      const c = y && i >= bpp ? out[(y - 1) * row + i - bpp] : 0;
+      let v = data[src + i];
+      if (type === 1) v += a;
+      else if (type === 2) v += b;
+      else if (type === 3) v += (a + b) >> 1;
+      else if (type === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      out[y * row + i] = v & 0xff;
+    }
+  }
+  return out;
+}
+
+const PLAIN = ["/FlateDecode", "/ASCII85Decode", "/ASCIIHexDecode", "/LZWDecode", "/RunLengthDecode"];
+
+// Wipes `rects` (unit-square boxes, y up) out of the image's own samples.
+// The samples are set to zero, whatever colour that is: the information is
+// gone, and the black box drawn over the page is what shows.
+// Returns a replacement stream, or null if this kind of image isn't supported.
+async function redactImage(ctx, xo, rects, { jpeg, getDocument }) {
+  const d = xo.dict;
+  const W = d.lookupMaybe(PDFName.of("Width"), PDFNumber)?.asNumber();
+  const H = d.lookupMaybe(PDFName.of("Height"), PDFNumber)?.asNumber();
+  if (!W || !H) return null;
+  const px = rects
+    .map((r) => ({
+      x0: Math.max(0, Math.floor(r.left * W)),
+      x1: Math.min(W, Math.ceil(r.right * W)),
+      y0: Math.max(0, Math.floor((1 - r.top) * H)),
+      y1: Math.min(H, Math.ceil((1 - r.bottom) * H)),
+    }))
+    .filter((r) => r.x1 > r.x0 && r.y1 > r.y0);
+  if (!px.length) return xo;
+
+  const keep = {};
+  for (const [k, v] of d.entries()) {
+    const key = k.toString().slice(1);
+    if (!["Length", "Filter", "DecodeParms"].includes(key)) keep[key] = v;
+  }
+  const f = d.get(PDFName.of("Filter"));
+  const filters = !f ? [] : f instanceof PDFArray ? f.asArray().map(String) : [String(f)];
+
+  const viaPdfjs = () => (getDocument ? rasterImage(ctx, xo, W, H, px, keep, getDocument) : null);
+  if (filters.at(-1) === "/DCTDecode") {
+    if (!jpeg || filters.length > 1 || d.get(PDFName.of("Decode"))) return viaPdfjs();
+    const out = await jpeg(xo.getContents(), W, H, px);
+    // the browser decodes to RGB, whatever the JPEG held
+    return ctx.stream(out, { ...keep, ColorSpace: "DeviceRGB", BitsPerComponent: 8, Filter: "DCTDecode" });
+  }
+  // JPX, JBIG2, CCITT: only pdf.js can decode those
+  if (filters.some((x) => !PLAIN.includes(x))) return viaPdfjs();
+
+  const mask = d.get(PDFName.of("ImageMask"))?.toString() === "true";
+  const bpc = mask ? 1 : d.lookupMaybe(PDFName.of("BitsPerComponent"), PDFNumber)?.asNumber();
+  const comps = components(ctx, d.lookup(PDFName.of("ColorSpace")), mask);
+  if (!comps || ![1, 2, 4, 8, 16].includes(bpc)) return null;
+
+  const parms = d.lookup(PDFName.of("DecodeParms"));
+  const last = parms instanceof PDFArray ? ctx.lookup(parms.asArray().at(-1)) : parms;
+  const data = unpredict(decodePDFRawStream(xo).decode().slice(), last instanceof PDFDict ? last : null, W);
+  const bits = comps * bpc; // per pixel
+  const row = Math.ceil((W * bits) / 8);
+  if (!data) return viaPdfjs(); // TIFF predictor
+  if (data.length < row * H) return null;
+  for (const r of px)
+    for (let y = r.y0; y < r.y1; y++)
+      for (let b = r.x0 * bits; b < r.x1 * bits; b++)
+        data[y * row + (b >> 3)] &= ~(0x80 >> (b & 7));
+  return ctx.flateStream(data, keep);
+}
+
+// Any image pdf.js can show: render it alone, one pixel per sample, black out
+// the rects, and store the pixels plainly (1-bit if it was 1-bit, else RGB).
+// SMask and stencil Mask are left out of the render and kept on the result.
+// ponytail: a colour photo comes back as Flate RGB, bigger than its JPX was.
+async function rasterImage(ctx, xo, W, H, px, keep, getDocument) {
+  const d = xo.dict;
+  if (d.lookup(PDFName.of("Mask")) instanceof PDFArray) return null; // colour-key mask: tied to the old samples
+  const mask = d.get(PDFName.of("ImageMask"))?.toString() === "true";
+  const oneBit = mask || d.lookupMaybe(PDFName.of("BitsPerComponent"), PDFNumber)?.asNumber() === 1;
+
+  const mini = await PDFDocument.create();
+  const copy = PDFObjectCopier.for(ctx, mini.context).copy(xo);
+  copy.dict.delete(PDFName.of("SMask"));
+  copy.dict.delete(PDFName.of("Mask"));
+  const page = mini.addPage([W, H]);
+  page.node.setXObject(PDFName.of("I"), mini.context.register(copy));
+  const src = `q ${W} 0 0 ${H} 0 0 cm /I Do Q`;
+  page.node.set(PDFName.of("Contents"), mini.context.register(mini.context.stream(src)));
+
+  const task = getDocument({ data: await mini.save({ useObjectStreams: false }) });
+  try {
+    const pdf = await task.promise;
+    const pg = await pdf.getPage(1);
+    const { canvas, context } = pdf.canvasFactory.create(W, H);
+    await pg.render({ canvasContext: context, canvas, viewport: pg.getViewport({ scale: 1 }), background: "white" }).promise;
+    context.fillStyle = "#000";
+    for (const r of px) context.fillRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+    const rgba = context.getImageData(0, 0, W, H).data;
+
+    const out = { ...keep };
+    for (const k of ["Decode", "ColorSpace", "BitsPerComponent"]) delete out[k];
+    if (oneBit) {
+      const row = Math.ceil(W / 8);
+      const bits = new Uint8Array(row * H); // 0 = black (and painted, for a mask)
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++) {
+          const i = (y * W + x) * 4;
+          if (rgba[i] + rgba[i + 1] + rgba[i + 2] >= 384) bits[y * row + (x >> 3)] |= 0x80 >> (x & 7);
+        }
+      if (!mask) Object.assign(out, { ColorSpace: "DeviceGray" });
+      return ctx.flateStream(bits, { ...out, BitsPerComponent: 1 });
+    }
+    const rgb = new Uint8Array(W * H * 3);
+    for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
+      rgb[i] = rgba[j];
+      rgb[i + 1] = rgba[j + 1];
+      rgb[i + 2] = rgba[j + 2];
+    }
+    return ctx.flateStream(rgb, { ...out, ColorSpace: "DeviceRGB", BitsPerComponent: 8 });
+  } finally {
+    await task.destroy();
+  }
+}
+
+/* ---------- public API ---------- */
+
+/**
+ * boxes: [{ id, pageIndex, left, bottom, right, top }] in PDF user space.
+ * jpeg(bytes, width, height, pixelRects) -> Promise<jpeg bytes> blackens a
+ * JPEG image and keeps it a JPEG (the browser supplies one).
+ * getDocument is pdf.js's, for images only pdf.js can decode (JPX, JBIG2,
+ * CCITT); without it those fail their box.
+ * cover: false cuts without drawing the black boxes.
+ * Changes `doc` in place; returns { failed: [box id] }.
+ */
+export async function redact(doc, boxes, { jpeg, getDocument, cover = true } = {}) {
+  const ctx = doc.context;
+  const failed = new Set();
+  const fontCache = new Map();
+  const byPage = new Map();
+  for (const b of boxes) {
+    if (!byPage.has(b.pageIndex)) byPage.set(b.pageIndex, []);
+    byPage.get(b.pageIndex).push(b);
+  }
+
+  for (const [pageIndex, pageBoxes] of byPage) {
+    const page = doc.getPages()[pageIndex];
+    if (!page) {
+      pageBoxes.forEach((b) => failed.add(b.id));
+      continue;
+    }
+    // XObjects drawn under a box, by object: one may be drawn several times,
+    // so its boxes are collected first and it is rewritten once.
+    const queued = new Map();
+    const todo = {
+      add(ref, xo, sub, local, res) {
+        const key = ref.toString();
+        if (!queued.has(key)) queued.set(key, { ref, xo, sub, res, boxes: [], done: 0 });
+        queued.get(key).boxes.push(...local);
+      },
+    };
+
+    const contents = page.node.Contents();
+    const list = contents instanceof PDFArray ? contents.asArray() : [page.node.get(PDFName.of("Contents"))];
+    const streams = list.map((r) => ctx.lookup(r)).filter((s) => s instanceof PDFRawStream);
+    const joined = streams.map((s) => {
+      try {
+        return decodePDFRawStream(s).decode();
+      } catch {
+        return null;
+      }
+    });
+    if (joined.some((x) => !x)) {
+      pageBoxes.forEach((b) => failed.add(b.id));
+      continue;
+    }
+    const parts = [];
+    for (const s of joined) parts.push(...s, 0x0a);
+    const r = walk(Uint8Array.from(parts), page.node.Resources(), pageBoxes, todo, fontCache);
+    r.failed.forEach((id) => failed.add(id));
+    if (r.bytes) {
+      // one stream replaces them all; the old ones are dropped when saved
+      page.node.set(PDFName.of("Contents"), ctx.register(ctx.flateStream(r.bytes)));
+    }
+
+    // forms may queue more forms; a form reached again with new boxes is redone
+    for (let more = true; more; ) {
+      more = false;
+      for (const q of queued.values()) {
+        if (q.done === q.boxes.length) continue;
+        more = true;
+        q.done = q.boxes.length;
+        try {
+          if (q.sub === "/Image") {
+            // the alpha (SMask) or stencil (Mask) can hold the shape itself
+            // (a signature in a transparent PNG), so it is wiped the same way
+            const parts = [[q.ref, q.xo]];
+            for (const key of ["SMask", "Mask"]) {
+              const r = q.xo.dict.get(PDFName.of(key));
+              const m = r instanceof PDFRef ? ctx.lookup(r) : null;
+              if (m instanceof PDFRawStream) parts.push([r, m]);
+            }
+            for (const [ref, xo] of parts) {
+              const next = await redactImage(ctx, xo, q.boxes, { jpeg, getDocument });
+              if (!next) q.boxes.forEach((b) => failed.add(b.id));
+              else if (next !== xo) {
+                next.dict?.delete(PDFName.of("Alternates")); // other versions of the image
+                ctx.assign(ref, next);
+              }
+            }
+            continue;
+          }
+          // ponytail: a form shared by several pages is rewritten in place, so a
+          // box over it on one page also cuts it where the others draw it.
+          const src = decodePDFRawStream(q.xo).decode();
+          const f = walk(src, q.res, q.boxes, todo, fontCache);
+          f.failed.forEach((id) => failed.add(id));
+          if (f.bytes) {
+            const keep = {};
+            for (const [k, v] of q.xo.dict.entries()) {
+              const key = k.toString().slice(1);
+              if (!["Length", "Filter", "DecodeParms"].includes(key)) keep[key] = v;
+            }
+            ctx.assign(q.ref, ctx.flateStream(f.bytes, keep));
+          }
+        } catch {
+          q.boxes.forEach((b) => failed.add(b.id)); // a broken stream fails its box
+        }
+      }
+    }
+
+    page.node.delete(PDFName.of("Thumb")); // a thumbnail would still show it
+
+    // annotations in a box go; form fields would leave their value behind in
+    // the AcroForm, so those fail instead
+    const annots = page.node.Annots();
+    if (annots && cover) {
+      const kept = [];
+      const gone = new Set(); // ref strings of removed annotations
+      for (const a of annots.asArray()) {
+        const d = ctx.lookup(a);
+        const rect = d?.lookupMaybe?.(PDFName.of("Rect"), PDFArray)?.asArray().map((v) => v.asNumber?.() ?? 0);
+        const box = rect && { left: Math.min(rect[0], rect[2]), right: Math.max(rect[0], rect[2]), bottom: Math.min(rect[1], rect[3]), top: Math.max(rect[1], rect[3]) };
+        const hits = box ? pageBoxes.filter((b) => meets(b, box)) : [];
+        if (!hits.length) kept.push(a);
+        else if (d.get(PDFName.of("Subtype"))?.toString() === "/Widget") {
+          kept.push(a);
+          hits.forEach((b) => failed.add(b.id));
+        } else gone.add(a.toString());
+      }
+      // a popup or reply belongs to the note it points at: it goes too
+      const linked = (a) =>
+        ["Parent", "IRT"].some((k) => gone.has(ctx.lookup(a)?.get?.(PDFName.of(k))?.toString()));
+      for (let more = true; more; ) {
+        more = false;
+        for (const a of kept.filter((x) => !gone.has(x.toString()) && linked(x))) {
+          gone.add(a.toString());
+          more = true;
+        }
+      }
+      // emptied, not just unlinked: the structure tree or another page may
+      // still point at the object, and it would be saved with its text
+      for (const a of annots.asArray())
+        if (gone.has(a.toString())) {
+          const d = ctx.lookup(a);
+          for (const k of d?.keys?.() ?? []) d.delete(k);
+        }
+      page.node.set(PDFName.of("Annots"), ctx.obj(kept.filter((a) => !gone.has(a.toString()))));
+    }
+
+    if (cover)
+      for (const b of pageBoxes)
+        page.drawRectangle({ x: b.left, y: b.bottom, width: b.right - b.left, height: b.top - b.bottom, color: rgb(0, 0, 0) });
+  }
+  return { failed: [...failed] };
+}
+
+/* ---------- finding text to redact ---------- */
+
+const foldChar = (c, matchCase) => {
+  if (matchCase) return c;
+  const l = c.toLowerCase();
+  return l.length === c.length ? l : c;
+};
+
+/**
+ * Boxes covering every match of `find` on every page, from the glyphs' real
+ * positions (so a box takes exactly the matched letters, not its neighbours).
+ * Returns { boxes: [{ pageIndex, left, bottom, right, top }], matches,
+ * unplaced }: unplaced counts pages with text the walker could not place or
+ * read (unknown fonts, glyphs with no character).
+ */
+export function findText(doc, find, matchCase) {
+  const boxes = [];
+  if (!find) return { boxes, matches: 0, unplaced: 0 };
+  let matches = 0;
+  // runs of white space count as one: justified text (Tw) and letter-spaced
+  // runs put a pen gap next to a real space
+  const needle = [...find.replace(/\s+/g, " ")].map((c) => foldChar(c, matchCase)).join("");
+  const fontCache = new Map();
+  const everywhere = [{ id: "all", left: -1e9, right: 1e9, bottom: -1e9, top: 1e9 }];
+  let unplaced = 0;
+
+  doc.getPages().forEach((page, pageIndex) => {
+    const glyphs = []; // { c, box } in drawing order; box null = a gap
+    const onGlyph = (c, box) => {
+      const prev = glyphs[glyphs.length - 1]?.box;
+      if (prev) {
+        const h = Math.max(box.top - box.bottom, 1);
+        const sameLine = Math.abs(box.bottom - prev.bottom) < h * 0.5;
+        // a word gap drawn by moving the pen, not with a space character
+        if (!sameLine || box.left - prev.right > h * 0.15) glyphs.push({ c: " ", box: null });
+      }
+      glyphs.push({ c, box });
+    };
+    const forms = [];
+    const todo = { add: (ref, xo, sub, local, res, ctm) => sub === "/Form" && forms.push({ xo, res, ctm }) };
+    let unsure = false;
+    const run = (bytes, res, ctm0) => {
+      const r = walk(bytes, res, everywhere, todo, fontCache, { ctm0, onGlyph });
+      if (r.failed.size) unsure = true;
+    };
+    const contents = page.node.Contents();
+    const list = contents instanceof PDFArray ? contents.asArray() : [page.node.get(PDFName.of("Contents"))];
+    const parts = [];
+    for (const ref of list) {
+      const st = page.node.context.lookup(ref);
+      if (st instanceof PDFRawStream) parts.push(...decodePDFRawStream(st).decode(), 0x0a);
+    }
+    run(Uint8Array.from(parts), page.node.Resources(), ID);
+    const seen = new Set();
+    while (forms.length) {
+      const f = forms.shift();
+      if (seen.has(f.xo)) continue; // ponytail: a form drawn twice is searched at its first place only
+      seen.add(f.xo);
+      run(decodePDFRawStream(f.xo).decode(), f.res, f.ctm);
+    }
+
+    // text of the page, and which glyph each character came from (a ligature
+    // glyph gives several characters)
+    let text = "";
+    const owner = [];
+    // a glyph with no known character could be anything: say so
+    if (glyphs.some((g) => g.c === "\uFFFD")) unsure = true;
+    if (unsure) unplaced += 1;
+    glyphs.forEach((g, gi) => {
+      for (const c of g.c) {
+        if (/\s/.test(c) && /\s$/.test(text)) continue;
+        const f = /\s/.test(c) ? " " : foldChar(c, matchCase);
+        text += f;
+        for (let k = 0; k < f.length; k++) owner.push(gi);
+      }
+    });
+    for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + needle.length)) {
+      // one box per line the match runs over
+      let cur = null;
+      matches += 1;
+      const hit = glyphs.slice(owner[at], owner[at + needle.length - 1] + 1);
+      for (const g of hit) {
+        if (!g.box) continue;
+        const b = g.box;
+        // pull the sides in a little: a kerned neighbour may touch the glyph
+        const inset = (b.right - b.left) * 0.2;
+        const tight = { left: b.left + inset, right: b.right - inset, bottom: b.bottom, top: b.top };
+        if (cur && Math.abs(tight.bottom - cur.bottom) < (b.top - b.bottom) * 0.5) {
+          cur.left = Math.min(cur.left, tight.left);
+          cur.right = Math.max(cur.right, tight.right);
+          cur.top = Math.max(cur.top, tight.top);
+          cur.bottom = Math.min(cur.bottom, tight.bottom);
+        } else {
+          if (cur) boxes.push(cur);
+          cur = { pageIndex, ...tight };
+        }
+      }
+      if (cur) boxes.push(cur);
+    }
+  });
+  return { boxes, matches, unplaced };
+}
+
+/* ---------- text stored outside the pages ---------- */
+
+export const REDACTED = "[redacted]";
+
+/**
+ * Replaces `find` with REDACTED in every string the file keeps outside its
+ * page content: bookmarks, document info, annotation comments, form values,
+ * /Alt and /ActualText in the structure tree, and XMP metadata.
+ * Returns how many strings or metadata streams were changed.
+ */
+export function scrubStrings(doc, find, matchCase) {
+  if (!find) return 0;
+  const ctx = doc.context;
+  let changed = 0;
+  const fix = (v) => {
+    if (!(v instanceof PDFString || v instanceof PDFHexString)) return null;
+    const t = v.decodeText();
+    if (!countMatches(t, find, matchCase)) return null;
+    changed += 1;
+    return PDFHexString.fromText(replaceMatches(t, find, REDACTED, matchCase));
+  };
+  const stale = new Set(); // dicts whose drawn appearance shows the old value
+  const walkObj = (o) => {
+    if (o instanceof PDFDict)
+      for (const [k, v] of o.entries()) {
+        const n = fix(v);
+        if (n) {
+          o.set(k, n);
+          stale.add(o);
+        } else walkObj(v);
+      }
+    else if (o instanceof PDFArray)
+      o.asArray().forEach((v, i) => {
+        const n = fix(v);
+        if (n) o.set(i, n);
+        else walkObj(v);
+      });
+  };
+  for (const [ref, o] of ctx.enumerateIndirectObjects()) {
+    if (o instanceof PDFRawStream) {
+      walkObj(o.dict);
+      if (o.dict.get(PDFName.of("Type"))?.toString() !== "/Metadata") continue;
+      let xml;
+      try {
+        xml = new TextDecoder().decode(decodePDFRawStream(o).decode());
+      } catch {
+        continue;
+      }
+      if (!countMatches(xml, find, matchCase)) continue;
+      const keep = {};
+      for (const [k, v] of o.dict.entries()) {
+        const key = k.toString().slice(1);
+        if (!["Length", "Filter", "DecodeParms"].includes(key)) keep[key] = v;
+      }
+      // XMP is read by other tools uncompressed, so it stays uncompressed
+      ctx.assign(ref, ctx.stream(new TextEncoder().encode(replaceMatches(xml, find, REDACTED, matchCase)), keep));
+      changed += 1;
+    } else walkObj(o);
+  }
+  // A form field or note draws its value from an appearance stream (/AP),
+  // which still has the old text. Drop it, on the field and its widgets, and
+  // ask viewers to draw the field again from the scrubbed value.
+  let fields = false;
+  for (const d of stale) {
+    const kids = d.lookupMaybe(PDFName.of("Kids"), PDFArray)?.asArray().map((k) => ctx.lookup(k)) ?? [];
+    for (const x of [d, ...kids])
+      if (x instanceof PDFDict && x.get(PDFName.of("AP"))) {
+        x.delete(PDFName.of("AP"));
+        fields ||= !!(x.get(PDFName.of("FT")) || d.get(PDFName.of("FT")));
+      }
+  }
+  const acro = doc.catalog.lookupMaybe(PDFName.of("AcroForm"), PDFDict);
+  if (fields && acro) acro.set(PDFName.of("NeedAppearances"), ctx.obj(true));
+  return changed;
+}

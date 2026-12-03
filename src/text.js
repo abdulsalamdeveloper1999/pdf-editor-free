@@ -2,14 +2,17 @@
 // so the matching rule lives in exactly one place.
 const fold = (s, matchCase) => (matchCase ? s : s.toLowerCase());
 
-export function countMatches(str, find, matchCase) {
-  if (!find) return 0;
+// Start index of every match in `str`, left to right, not overlapping.
+export function matchIndexes(str, find, matchCase) {
+  if (!find) return [];
   const h = fold(str, matchCase);
   const n = fold(find, matchCase);
-  let c = 0;
-  for (let i = h.indexOf(n); i !== -1; i = h.indexOf(n, i + n.length)) c++;
-  return c;
+  const at = [];
+  for (let i = h.indexOf(n); i !== -1; i = h.indexOf(n, i + n.length)) at.push(i);
+  return at;
 }
+
+export const countMatches = (str, find, matchCase) => matchIndexes(str, find, matchCase).length;
 
 export function replaceMatches(str, find, replace, matchCase) {
   if (!find) return str;

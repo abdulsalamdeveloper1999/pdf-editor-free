@@ -26,6 +26,7 @@ aside > button:disabled, .foot button:disabled { opacity: .45; cursor: default; 
 .hits button:hover { background: #eff6ff; }
 .hits i { color: #6b7280; }
 .none, .hint { color: #6b7280; }
+.approx-title { margin: 0; font-size: 12px; font-weight: 600; color: #b45309; }
 .foot { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding-top: 10px; }
 .foot p { margin: 0; font-size: 12px; }
 
@@ -47,3 +48,14 @@ main { flex: 1; overflow: auto; padding: 20px; display: flex; flex-direction: co
 .tx.changed { border-bottom: 1px solid rgb(22 163 74 / .55); }
 .tx.changed.pending { color: #111; background: #fff; }
 .tx.failed { color: #111; background: #fee2e2; box-shadow: 0 0 0 1px #dc2626; }
+
+/* copy / paste regions */
+.pick { position: absolute; inset: 0; z-index: 5; cursor: crosshair; }
+.sel { position: absolute; border: 1px dashed #2563eb; background: rgb(37 99 235 / .08); }
+.pasted { position: absolute; z-index: 3; outline: 1px dashed rgb(37 99 235 / .5); cursor: move; touch-action: none; }
+.pasted:focus { outline: 2px solid #2563eb; }
+.redact { position: absolute; z-index: 4; background: #000; }
+.redact:focus { outline: 2px solid #2563eb; outline-offset: 1px; }
+.redact.failed { outline: 2px solid #dc2626; background: rgb(0 0 0 / .6); }
+.batch li { padding: 4px; font-size: 12px; border-bottom: 1px solid #f3f4f6; overflow-wrap: anywhere; }
+.batch li.bad { color: #b91c1c; }

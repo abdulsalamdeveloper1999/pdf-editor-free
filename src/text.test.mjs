@@ -17,3 +17,10 @@ test('replace', () => {
   assert.equal(replaceMatches('abc', '', 'X', true), 'abc');
   assert.equal(replaceMatches('hello', 'l', '', true), 'heo');
 });
+
+test('matchIndexes', async () => {
+  const { matchIndexes } = await import('./text.js');
+  assert.deepEqual(matchIndexes('aXa xa', 'xa', false), [1, 4]);
+  assert.deepEqual(matchIndexes('aaaa', 'aa', true), [0, 2]);
+  assert.deepEqual(matchIndexes('abc', '', true), []);
+});

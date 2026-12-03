@@ -11,6 +11,7 @@ import {
   decodePDFRawStream,
 } from "pdf-lib";
 import { Encodings, Font, FontNames } from "@pdf-lib/standard-fonts";
+import { savePdf } from "./pdf.js";
 
 const WS = new Set([0x00, 0x09, 0x0a, 0x0c, 0x0d, 0x20]);
 const DELIM = new Set([
@@ -69,7 +70,7 @@ function skipLiteral(b, i) {
   return b.length;
 }
 
-function skipInlineImage(b, i) {
+export function skipInlineImage(b, i) {
   for (; i < b.length - 1; i++) {
     if (
       WS.has(b[i]) &&
@@ -82,7 +83,7 @@ function skipInlineImage(b, i) {
   return b.length;
 }
 
-function tokenize(b) {
+export function tokenize(b) {
   const out = [];
   let i = 0;
   while (i < b.length) {
@@ -150,7 +151,7 @@ function tokenize(b) {
   return out;
 }
 
-function strBytes(b, tok) {
+export function strBytes(b, tok) {
   if (tok.hex) {
     let h = latin1(b, tok.s + 1, tok.e - 1).replace(/[^0-9a-fA-F]/g, "");
     if (h.length % 2) h += "0";
@@ -186,7 +187,7 @@ function strBytes(b, tok) {
   return Uint8Array.from(o);
 }
 
-const toHex = (bytes) => {
+export const toHex = (bytes) => {
   let h = "";
   for (const x of bytes) h += x.toString(16).padStart(2, "0");
   return `<${h}>`;
@@ -251,7 +252,7 @@ const STD14 = {
 
 // Glyph advances in 1/1000 em — the same numbers the viewer lays the page out
 // with, so a fitted run measures exactly as it will render.
-function widthLookup(fontDict, twoByte) {
+export function widthLookup(fontDict, twoByte) {
   const first = fontDict
     .lookupMaybe(PDFName.of("FirstChar"), PDFNumber)
     ?.asNumber();
@@ -320,7 +321,7 @@ function widthLookup(fontDict, twoByte) {
   };
 }
 
-function buildMap(fontDict) {
+export function buildMap(fontDict) {
   const twoByte = fontDict?.get(PDFName.of("Subtype"))?.toString() === "/Type0";
   let toUni = null;
   const tu = fontDict?.lookupMaybe?.(PDFName.of("ToUnicode"), PDFRawStream);
@@ -344,6 +345,7 @@ function buildMap(fontDict) {
   const glyphWidth = widthLookup(fontDict, twoByte);
 
   return {
+    char: (code) => toUni.get(code),
     decode(bytes) {
       let out = "";
       const step = twoByte ? 2 : 1;
@@ -381,6 +383,16 @@ function buildMap(fontDict) {
   };
 }
 
+// The font dictionary a Tf name refers to in `resources`, or null.
+export function fontDict(resources, name) {
+  try {
+    const fonts = resources?.lookupMaybe?.(PDFName.of("Font"), PDFDict);
+    return fonts?.lookup(PDFName.of(name), PDFDict) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /* ---------- collect the editable text runs of one content stream ---------- */
 
 function showOps(bytes, resources, mapCache) {
@@ -401,13 +413,7 @@ function showOps(bytes, resources, mapCache) {
       mapCache.set(resources, cache);
     }
     if (!cache.has(name)) {
-      const fonts = resources?.lookupMaybe?.(PDFName.of("Font"), PDFDict);
-      let dict = null;
-      try {
-        dict = fonts?.lookup(PDFName.of(name), PDFDict) ?? null;
-      } catch {
-        dict = null;
-      }
+      const dict = fontDict(resources, name);
       cache.set(name, dict ? buildMap(dict) : null);
     }
     return cache.get(name);
@@ -745,5 +751,5 @@ export async function applyEdits(doc, edits) {
     });
   }
 
-  return { bytes: await doc.save(), failed, placed };
+  return { bytes: await savePdf(doc), failed, placed };
 }
