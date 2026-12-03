@@ -3,7 +3,7 @@ import { getDocument } from "./pdfjs";
 import { PDFDocument } from "pdf-lib";
 import PdfPage from "./PdfPage";
 import { applyPastes } from "./paste";
-import { ocrMatchBoxes } from "./ocr";
+import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
 import { findText, redact, scrubStrings } from "./redact";
@@ -90,8 +90,9 @@ export default function App() {
       setDocId((d) => d + 1);
       setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}`);
 
-      // Scanned pages have no text layer: read them with OCR, one at a time.
-      const scanned = out.filter((p) => !p.items.length);
+      // Scanned pages (or scanned parts of pages) are read with OCR, one at a time.
+      const scanned = [];
+      for (const p of out) if (await needsOcr(p.page, p.items)) scanned.push(p);
       try {
         for (const [k, p] of scanned.entries()) {
           setStatus(`Reading scanned page ${p.num} (${k + 1} of ${scanned.length})…`);
@@ -99,7 +100,9 @@ export default function App() {
           if (seq !== opened.current) return;
           setPages((prev) =>
             prev.map((q) =>
-              q.num === p.num ? { ...q, items, styles: { ...q.styles, ...styles } } : q,
+              q.num === p.num
+                ? { ...q, items: mergeOcr(q.items, items), styles: { ...q.styles, ...styles } }
+                : q,
             ),
           );
         }

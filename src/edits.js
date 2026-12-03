@@ -1,6 +1,6 @@
 import { PDFDocument } from "pdf-lib";
 import { applyEdits } from "./rewrite.js";
-import { applyOcrEdits } from "./ocr.js";
+import { applyOcrEdits, ink } from "./ocr.js";
 
 // Shared by the editor and the batch: how a page's text is read, and how an
 // edit to one run is described to the rewrite engine.
@@ -10,11 +10,15 @@ import { applyOcrEdits } from "./ocr.js";
 export async function readPage(page, num) {
   const [left, , right] = page.view;
   const { items, styles } = await page.getTextContent();
+  // A searchable scan's text layer is invisible: editing it would change
+  // nothing on screen, so such a page counts as having no text (OCR reads it).
+  // ponytail: per page, a page mixing visible and invisible text keeps both.
+  const shown = items.length && (await ink(page)).text;
   return {
     styles,
     left,
     right,
-    items: items
+    items: (shown ? items : [])
       .map((it, i) => ({
         id: `${num}-${i}`,
         page: num,
@@ -46,6 +50,8 @@ export function editFor(it, page, to) {
     if (Math.abs(o.transform[4] + o.width - (x + it.width)) <= 1) onRight += 1;
   }
 
+  const [a, b] = it.transform;
+  const upright = a > 0 && Math.abs(b) < a * 0.01;
   const sameLine = page.items.filter(
     (o) => o !== it && Math.abs(o.transform[5] - y) <= size * 0.35,
   );
@@ -55,7 +61,10 @@ export function editFor(it, page, to) {
     from: it.str,
     to,
     ocr: it.ocr,
-    geom: {
+    // the column rules below measure along x: rotated text just grows along
+    // its own line instead of being squeezed against the wrong edge
+    // ponytail: no fitting for rotated runs; measure along the run's direction if they crowd
+    geom: !upright ? null : {
       x,
       size,
       rightAligned: onRight > onLeft,

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { PDFDocument, PDFName } from 'pdf-lib';
+import { PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
+import { createCanvas } from '@napi-rs/canvas';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { applyOcrEdits, linesToItems } from './ocr.js';
+import { applyOcrEdits, linesToItems, mergeOcr, needsOcr, ocrMatchBoxes } from './ocr.js';
 import { FONTS } from './fonts.js';
 
 // a 2x viewport over a 300x300 page: pixel (x, y) -> PDF (x/2, 300 - y/2)
@@ -21,7 +22,7 @@ test('maps an OCR line and its font match to PDF units', () => {
   assert.deepEqual(good.transform, [14, 0, 0, 14, 49, 186]);
   assert.deepEqual(good.ocr, {
     left: 50, bottom: 182, right: 150, top: 200, x: 49, base: 186, size: 14,
-    font: 'DejaVuSans-Bold.ttf', family: 'DejaVu Sans Bold', approx: false,
+    dir: [1, 0], font: 'DejaVuSans-Bold.ttf', family: 'DejaVu Sans Bold', approx: false,
   });
   assert.equal(weak.ocr.approx, true);
 });
@@ -64,4 +65,55 @@ test('every bundled font can be embedded and written with', async () => {
     async (file) => readFileSync(FONTS.find((f) => f.file === file).src),
   );
   assert.deepEqual(failed, []);
+});
+
+// A scan with some real text on it (an earlier edit, a stamp) still needs OCR
+// for the rest; a text page with a small logo doesn't.
+test('needsOcr: big images do, small logos do not; mergeOcr skips lines that are real text', async () => {
+  const png = createCanvas(20, 20).toBuffer('image/png');
+  const page = async (img) => {
+    const doc = await PDFDocument.create();
+    const p = doc.addPage([400, 400]);
+    p.drawImage(await doc.embedPng(png), img);
+    p.drawText('Real line', { x: 20, y: 380, size: 12, font: await doc.embedFont(StandardFonts.Helvetica) });
+    const pdf = await pdfjs.getDocument({ data: await doc.save(), verbosity: 0 }).promise;
+    const pg = await pdf.getPage(1);
+    const items = (await pg.getTextContent()).items.filter((i) => i.str.trim());
+    return { pg, items };
+  };
+  const scan = await page({ x: 0, y: 0, width: 400, height: 400 });
+  assert.equal(scan.items.length, 1);
+  assert.equal(await needsOcr(scan.pg, scan.items), true);
+  const logo = await page({ x: 300, y: 300, width: 60, height: 60 });
+  assert.equal(await needsOcr(logo.pg, logo.items), false);
+  assert.equal(await needsOcr(logo.pg, []), true);
+
+  const ocr = (str, bottom, top) => ({ str, ocr: { left: 20, right: 120, bottom, top } });
+  const merged = mergeOcr(scan.items, [ocr('Real line', 378, 392), ocr('Scanned line', 300, 312)]);
+  assert.deepEqual(merged.map((i) => i.str), ['Real line', 'Scanned line']);
+});
+
+// /Rotate 90: what reads left-to-right on screen runs up the page in PDF
+// units, so the item, the written edit and redaction boxes must run up too.
+test('OCR on a /Rotate 90 page follows the rotation', async () => {
+  const doc = await PDFDocument.create();
+  doc.addPage([300, 400]).setRotation({ type: 'degrees', angle: 90 });
+  const pdf = await pdfjs.getDocument({ data: await doc.save(), verbosity: 0 }).promise;
+  const rvp = (await pdf.getPage(1)).getViewport({ scale: 2 }); // 800 x 600 px on screen
+  const line = { text: 'Total: 48', bbox: { x0: 100, y0: 200, x1: 300, y1: 236 }, baseline: { y0: 228, y1: 228 } };
+  const [it] = linesToItems([line], [{ font: bold, size: 28, x: 100, score: 1 }], rvp, 1, 0.97);
+  assert.deepEqual(it.ocr.dir.map(Math.round), [0, 1]);
+  assert.deepEqual(it.transform.slice(0, 4).map(Math.round), [0, 14, -14, 0]);
+  assert.equal(Math.round(it.ocr.top - it.ocr.bottom), 100); // 200 px long, along y
+
+  const [box] = ocrMatchBoxes(it, 'Total', true);
+  assert.equal(Math.round(box.bottom), Math.round(it.ocr.bottom));
+  assert.ok(box.top < it.ocr.top && box.right === it.ocr.right);
+
+  const { bytes } = await applyOcrEdits(await doc.save(), [{ id: 'a', pageIndex: 0, to: 'Total: 50', ocr: it.ocr }],
+    async (f) => readFileSync(FONTS.find((x) => x.file === f).src));
+  const out = await pdfjs.getDocument({ data: bytes, verbosity: 0 }).promise;
+  const [t] = (await (await out.getPage(1)).getTextContent()).items.filter((i) => i.str.trim());
+  assert.equal(t.str, 'Total: 50');
+  assert.deepEqual(t.transform.slice(0, 4).map(Math.round), [0, 14, -14, 0]);
 });

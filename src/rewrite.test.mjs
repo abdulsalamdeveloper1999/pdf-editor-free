@@ -233,3 +233,20 @@ test('does not reuse the page font for a Form XObject of the same name', async (
   const text = Buffer.from(out).toString('latin1');
   assert.ok(!/FIRM/.test(text), 'must not have written into the unusable font');
 });
+
+test('a longer edit to sideways text is not squeezed against the page edge', async () => {
+  const { PDFDocument, StandardFonts, degrees } = await import('pdf-lib');
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const { readPage, writeEdits, editFor } = await import('./edits.js');
+  const doc = await PDFDocument.create();
+  const p = doc.addPage([595, 842]);
+  p.drawText('Sideways margin note', { x: 540, y: 300, size: 12, font: await doc.embedFont(StandardFonts.Helvetica), rotate: degrees(90) });
+  const bytes = await doc.save();
+  const pg = await (await pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 }).promise).getPage(1);
+  const page = await readPage(pg, 1);
+  const { bytes: out } = await writeEdits(bytes, [editFor(page.items[0], page, 'Sideways note changed')]);
+  const pg2 = await (await pdfjs.getDocument({ data: out, verbosity: 0 }).promise).getPage(1);
+  const [t] = (await pg2.getTextContent()).items.filter((i) => i.str.trim());
+  assert.equal(t.str, 'Sideways note changed');
+  assert.deepEqual(t.transform.slice(0, 4).map(Math.round), [0, 12, -12, 0]);
+});

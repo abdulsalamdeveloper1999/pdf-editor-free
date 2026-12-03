@@ -2,14 +2,15 @@ import { PDFDocument } from "pdf-lib";
 import { editFor, readPage, writeEdits } from "./edits.js";
 import { countMatches, replaceMatches } from "./text.js";
 import { findText, redact, scrubStrings } from "./redact.js";
-import { ocrMatchBoxes } from "./ocr.js";
+import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr.js";
 import { savePdf } from "./pdf.js";
 
 // Folder runs: the editor's Replace all and Redact matches, over many files.
 // tools = { getDocument (pdf.js), ocrPage?, fontBytes?, jpeg? } — without
-// ocrPage, scanned pages (no text layer) are skipped and counted as such.
+// ocrPage, scanned pages (see needsOcr) are counted as such and only their
+// real text is used.
 
-// Each page's text runs; a page with none is read with OCR when it can be.
+// Each page's text runs, plus OCR of its scanned part when it can be.
 async function pagesOf(bytes, tools, each) {
   const task = tools.getDocument({ data: bytes.slice() });
   let scanned = 0;
@@ -19,13 +20,14 @@ async function pagesOf(bytes, tools, each) {
     for (let n = 1; n <= pdf.numPages; n++) {
       const pg = await pdf.getPage(n);
       const page = await readPage(pg, n);
-      if (!page.items.length) {
+      if (await needsOcr(pg, page.items)) {
         if (!tools.ocrPage) {
           scanned += 1;
-          continue;
+          if (!page.items.length) continue;
+        } else {
+          page.items = mergeOcr(page.items, (await tools.ocrPage(pg, n)).items);
+          ocred += 1;
         }
-        page.items = (await tools.ocrPage(pg, n)).items;
-        ocred += 1;
       }
       each(page);
     }

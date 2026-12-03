@@ -51,14 +51,18 @@ export default function PdfPage({
           // a right-aligned run is redrawn further left; follow it so the
           // click target stays on the text
           const moved = (placed[it.id] ?? 0) * p.vp.scale;
+          // sideways text: the box turns with it, pinned at the text's top-left
+          const angle = Math.atan2(tx[1], tx[0]);
+          const [cos, sin] = [Math.cos(angle), Math.sin(angle)];
           return (
             <span
               key={it.id}
               id={`t${it.id}`}
               className={`tx${changed ? " changed" : ""}${changed && stale ? " pending" : ""}${hit ? " hit" : ""}${failed.has(it.id) ? " failed" : ""}`}
               style={{
-                left: `${tx[4] - moved}px`,
-                top: `${tx[5] - size}px`,
+                left: `${tx[4] + size * sin - moved * cos}px`,
+                top: `${tx[5] - size * cos - moved * sin}px`,
+                transform: angle ? `rotate(${angle}rad)` : undefined,
                 fontSize: `${size}px`,
                 lineHeight: `${size}px`,
                 // match the original run so the box covers it exactly while focused
