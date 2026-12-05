@@ -670,6 +670,20 @@ export default function App() {
     window.addEventListener("keydown", on);
     return () => window.removeEventListener("keydown", on);
   }, []);
+  // a phone turned (or a window narrowed to phone size) refits the page to the
+  // new width; height-only changes, like the on-screen keyboard, are ignored
+  const refit = useRef(null);
+  refit.current = fitWidth;
+  useEffect(() => {
+    let width = innerWidth;
+    const on = () => {
+      if (innerWidth === width) return;
+      width = innerWidth;
+      if (matchMedia(PHONE).matches) refit.current();
+    };
+    window.addEventListener("resize", on);
+    return () => window.removeEventListener("resize", on);
+  }, []);
 
   const mac = /Mac/.test(navigator.platform);
   const key = (k) => (mac ? `⌘${k}` : `Ctrl+${k}`);
