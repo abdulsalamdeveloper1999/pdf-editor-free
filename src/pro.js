@@ -1,16 +1,20 @@
 // Pro: redaction, OCR edits, folder find/replace, password protection and
 // watermark removal. Everyone gets FREE_DOWNLOADS downloads that use them;
-// after that a Lemon Squeezy licence key unlocks them.
+// after that a Dodo Payments licence key unlocks them.
 // The key and the free-download count live in this browser's localStorage.
 // ponytail: a cleared localStorage gives the free downloads back; stopping
 // that needs accounts and a server.
 
-// Fill these in from your Lemon Squeezy dashboard.
-export const STORE_ID = 0; // Settings > Stores: a key from another store is refused
+// From the Dodo Payments dashboard. These are TEST mode values: test cards
+// only. Going live: set TEST to false and paste the live business ID and
+// product IDs (live products are created separately).
+const TEST = true;
+export const BUSINESS_ID = "bus_0NtRbpRtF2Nr9RGqKNMHy"; // Settings > Business: a key from another business is refused
+const buy = (product) => `https://${TEST ? "test." : ""}checkout.dodopayments.com/buy/${product}?quantity=1`;
 export const CHECKOUT = {
-  monthly: "", // Products > (variant) > Share: checkout link
-  yearly: "",
-  lifetime: "",
+  monthly: buy("pdt_0NtRcWXzSbHzmJxws5O22"),
+  yearly: buy("pdt_0NtRcnEFmmW7rSsUhRn6U"),
+  lifetime: buy("pdt_0NtRcyoDeOEjq0pIGHdkf"),
 };
 export const PLANS = [
   { id: "monthly", name: "Monthly", price: "$6.99", per: "a month" },
@@ -19,7 +23,7 @@ export const PLANS = [
 ];
 export const FREE_DOWNLOADS = 3;
 
-const API = "https://api.lemonsqueezy.com/v1/licenses/";
+const API = `https://${TEST ? "test" : "live"}.dodopayments.com/licenses/`;
 const KEY = "pro-licence";
 const USED = "pro-free-used";
 
@@ -41,33 +45,33 @@ export function allowPro() {
   return true;
 }
 
+// These endpoints need no token and allow browser calls (CORS *).
 async function call(action, fields) {
   const r = await fetch(API + action, {
     method: "POST",
-    headers: { Accept: "application/json" },
-    body: new URLSearchParams(fields),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(fields),
   });
-  return r.json();
+  return { status: r.status, body: await r.json() };
 }
-const ours = (r) => !STORE_ID || r.meta?.store_id === STORE_ID;
 
 // Activates a key on this device; throws with a message the user can act on.
 export async function activate(key) {
-  const r = await call("activate", { license_key: key.trim(), instance_name: navigator.userAgent.slice(0, 100) });
-  if (!r.activated)
-    throw new Error(/not found/i.test(r.error) ? "That key wasn't found. Copy it again from your receipt email." : r.error || "This key could not be activated");
-  if (!ours(r)) throw new Error("This key is not for this app");
-  localStorage.setItem(KEY, JSON.stringify({ key: key.trim(), instance: r.instance?.id }));
+  const { status, body } = await call("activate", { license_key: key.trim(), name: navigator.userAgent.slice(0, 100) });
+  if (status === 404) throw new Error("That key wasn't found. Copy it again from your receipt email.");
+  if (status !== 200 && status !== 201) throw new Error(body.message || "This key could not be activated");
+  if (BUSINESS_ID && body.business_id !== BUSINESS_ID) throw new Error("This key is not for this app");
+  localStorage.setItem(KEY, JSON.stringify({ key: key.trim(), instance: body.id }));
 }
 
-// At start: a key that was refunded, disabled or whose subscription ended is
-// dropped. Offline, or if the check fails, the key is kept.
+// At start: a key that was refunded, disabled or whose subscription ended
+// is dropped. Offline, or if the check fails, the key is kept.
 export async function recheck() {
   const l = licence();
   if (!l) return;
   try {
-    const r = await call("validate", { license_key: l.key, ...(l.instance && { instance_id: l.instance }) });
-    if (r.valid === false || !ours(r)) localStorage.removeItem(KEY);
+    const { body } = await call("validate", { license_key: l.key, ...(l.instance && { license_key_instance_id: l.instance }) });
+    if (body.valid === false) localStorage.removeItem(KEY);
   } catch {
     // offline: keep it
   }

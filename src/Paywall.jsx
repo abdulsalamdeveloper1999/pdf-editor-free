@@ -56,7 +56,7 @@ export default function Paywall({ onClose, onUnlocked }) {
         </div>
         {error && <p className="error">{error}</p>}
       </form>
-      <p className="fine">Your files still never leave this device. Only the key is checked with our payment provider, Lemon Squeezy.</p>
+      <p className="fine">Your files still never leave this device. Only the key is checked with our payment provider, Dodo Payments.</p>
       <div className="row end">
         <button onClick={() => dlg.current.close()}>Not now</button>
       </div>
