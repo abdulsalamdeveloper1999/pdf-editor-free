@@ -5,6 +5,7 @@ import PdfPage, { Thumb, viewport } from "./PdfPage";
 import Signature from "./Signature";
 import Paywall from "./Paywall";
 import { FREE_DOWNLOADS, allowPro, freeLeft, licence, recheck } from "./pro";
+import { track } from "./track";
 import { applyPastes } from "./paste";
 import { NOTE, applyAdditions, corners } from "./additions";
 import { appendPdf, arrangePages } from "./pages";
@@ -192,6 +193,7 @@ export default function App() {
       setPassword("");
       setDocId((d) => d + 1);
       setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}`);
+      track("pdf-opened");
       // a phone opens the page at the width of the screen
       if (matchMedia(PHONE).matches) setZoom(fitZoom(out[0].page, 0) ?? 1);
 
@@ -302,6 +304,24 @@ export default function App() {
     if (!ok) setPaywall(true);
     return ok;
   };
+  // each Pro tool counts once per opened PDF
+  const counted = useRef({ doc: -1, tools: new Set() });
+  const inUse = {
+    redaction: redactions.length > 0,
+    "redact-search": redactTerms.length > 0,
+    watermark: watermarks.length > 0,
+    password: !!password,
+    "ocr-edit": changed.some((it) => it.ocr),
+  };
+  useEffect(() => {
+    const c = counted.current;
+    if (c.doc !== docId) Object.assign(c, { doc: docId, tools: new Set() });
+    for (const [tool, on] of Object.entries(inUse))
+      if (on && !c.tools.has(tool)) {
+        c.tools.add(tool);
+        track("pro-tool", { tool });
+      }
+  });
   const proNote = () => (freeLeft() < FREE_DOWNLOADS && !licence() ? ` (${freeLeft()} free Pro download${freeLeft() === 1 ? "" : "s"} left)` : "");
 
   // The one place an edited document is built. Preview and export MUST go
@@ -541,6 +561,7 @@ export default function App() {
       return; // picker closed
     }
     if (!proOk()) return;
+    track("pro-tool", { tool: `folder-${kind}` });
     const opts = { find, replace, matchCase };
     const tools = { getDocument, ocrPage, fontBytes, jpeg: blackenJpeg };
     const [out, each] =

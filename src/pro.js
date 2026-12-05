@@ -8,6 +8,8 @@
 // From the Dodo Payments dashboard. These are TEST mode values: test cards
 // only. Going live: set TEST to false and paste the live business ID and
 // product IDs (live products are created separately).
+import { track } from "./track.js";
+
 const TEST = true;
 export const BUSINESS_ID = "bus_0NtRbpRtF2Nr9RGqKNMHy"; // Settings > Business: a key from another business is refused
 const buy = (product) => `https://${TEST ? "test." : ""}checkout.dodopayments.com/buy/${product}?quantity=1`;
@@ -40,8 +42,13 @@ export const freeLeft = () => Math.max(0, FREE_DOWNLOADS - (Number(localStorage.
 export function allowPro() {
   if (licence()) return true;
   const left = freeLeft();
-  if (!left) return false;
-  localStorage.setItem(USED, String(FREE_DOWNLOADS - left + 1));
+  if (!left) {
+    track("paywall-shown");
+    return false;
+  }
+  const used = FREE_DOWNLOADS - left + 1;
+  localStorage.setItem(USED, String(used));
+  track("free-download-used", { n: used });
   return true;
 }
 
@@ -57,11 +64,16 @@ async function call(action, fields) {
 
 // Activates a key on this device; throws with a message the user can act on.
 export async function activate(key) {
+  const fail = (reason, message) => {
+    track("key-failed", { reason });
+    throw new Error(message);
+  };
   const { status, body } = await call("activate", { license_key: key.trim(), name: navigator.userAgent.slice(0, 100) });
-  if (status === 404) throw new Error("That key wasn't found. Copy it again from your receipt email.");
-  if (status !== 200 && status !== 201) throw new Error(body.message || "This key could not be activated");
-  if (BUSINESS_ID && body.business_id !== BUSINESS_ID) throw new Error("This key is not for this app");
+  if (status === 404) fail("not-found", "That key wasn't found. Copy it again from your receipt email.");
+  if (status !== 200 && status !== 201) fail(String(status), body.message || "This key could not be activated");
+  if (BUSINESS_ID && body.business_id !== BUSINESS_ID) fail("other-business", "This key is not for this app");
   localStorage.setItem(KEY, JSON.stringify({ key: key.trim(), instance: body.id }));
+  track("key-activated");
 }
 
 // At start: a key that was refunded, disabled or whose subscription ended

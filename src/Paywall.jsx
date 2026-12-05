@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { CHECKOUT, FREE_DOWNLOADS, PLANS, activate } from "./pro";
+import { track } from "./track";
 
 // Shown when a download uses Pro features and the free ones are used up.
 export default function Paywall({ onClose, onUnlocked }) {
@@ -38,6 +39,7 @@ export default function Paywall({ onClose, onUnlocked }) {
             target="_blank"
             rel="noreferrer"
             aria-disabled={!CHECKOUT[p.id]}
+            onClick={() => track("plan-clicked", { plan: p.id, from: "paywall" })}
           >
             <b>{p.name}</b>
             <span className="price">{p.price}</span>

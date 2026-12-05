@@ -1,6 +1,7 @@
 // Prices and checkout links come from one place, src/pro.js, which the editor
 // uses too. Also writes the page's structured data from them.
 import { CHECKOUT, PLANS } from "../src/pro.js";
+import { track } from "../src/track.js";
 
 const tpl = document.getElementById("plan");
 for (const p of PLANS) {
@@ -13,6 +14,7 @@ for (const p of PLANS) {
   const a = card.querySelector("a");
   a.href = CHECKOUT[p.id] || "/app/";
   if (!CHECKOUT[p.id]) a.removeAttribute("target");
+  a.onclick = () => track("plan-clicked", { plan: p.id, from: "landing" });
   tpl.before(card);
 }
 
