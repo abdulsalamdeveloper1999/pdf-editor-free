@@ -22,6 +22,7 @@ const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const ADD_SIZE = 14; // new text, in pt
 const ADD_COLOR = "#000000";
 const STAMP_WIDTH = 200; // new images and signatures, in pt
+const REPO = "https://github.com/abdulsalamdeveloper1999/pdf-editor-free";
 const PHONE = "(max-width: 700px), (max-height: 500px) and (pointer: coarse)"; // keep in sync with index.css
 
 // Everything the user has changed, as one value: each change is one undo step.
@@ -925,6 +926,11 @@ export default function App() {
                 <li><Icon name="folder" /> Find and replace across a whole folder of PDFs</li>
               </ul>
               {status && <p className="note">{status}</p>}
+              <p className="legal">
+                Your files never leave this device. <a href={`${REPO}/blob/main/PRIVACY.md`} target="_blank" rel="noreferrer">Privacy</a>
+                {" · "}
+                <a href={`${REPO}/blob/main/TERMS.md`} target="_blank" rel="noreferrer">Terms</a>
+              </p>
             </div>
           )}
         </main>
