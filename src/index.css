@@ -240,17 +240,36 @@ textarea.field-input { resize: none; padding-top: 2px; }
 .field-input.check, .field-input.radio { accent-color: #0b7a75; cursor: pointer; }
 
 /* signature */
-dialog.sign {
+dialog.sign, dialog.paywall {
   width: min(560px, calc(100vw - 24px)); padding: 20px; border: 0; border-radius: 14px; box-shadow: var(--shadow);
   background: var(--chrome); color: var(--ink); display: flex; flex-direction: column; gap: 14px;
 }
-dialog.sign:not([open]) { display: none; }
-dialog.sign::backdrop { background: rgb(0 0 0 / .35); }
-dialog.sign h2 { font-size: 16px; font-weight: 600; }
+dialog.sign:not([open]), dialog.paywall:not([open]) { display: none; }
+dialog.sign::backdrop, dialog.paywall::backdrop { background: rgb(0 0 0 / .35); }
+dialog.sign h2, dialog.paywall h2 { font-size: 16px; font-weight: 600; }
 dialog.sign .seg { align-self: flex-start; }
 .pad { width: 100%; aspect-ratio: 3; background: #fff; border: 1px dashed var(--line); border-radius: 8px; touch-action: none; cursor: crosshair; }
 .typed { height: 90px; padding: 0 16px; font-size: 44px; border: 1px dashed var(--line); border-radius: 8px; background: #fff; color: #111; outline: 0; }
 .row.end { justify-content: flex-end; }
+dialog.paywall { width: min(560px, calc(100vw - 24px)); }
+.paywall .lede, .paywall .fine { color: var(--muted); }
+.paywall .fine { font-size: 12px; }
+.plans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.plan {
+  position: relative; display: grid; gap: 2px; padding: 14px 12px; border: 1px solid var(--line); border-radius: 10px;
+  color: inherit; text-decoration: none; text-align: center;
+}
+.plan:hover { border-color: var(--accent); }
+.plan.best { border: 2px solid var(--accent); }
+.plan[aria-disabled="true"] { opacity: .55; pointer-events: none; }
+.plan .price { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
+.plan .per { color: var(--muted); font-size: 12px; }
+.plan .tag { margin-top: 6px; font-size: 11px; font-weight: 600; color: var(--accent); }
+.paywall .key { display: grid; gap: 6px; }
+.paywall .key input { flex: 1; min-width: 0; height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--sunk); font-family: ui-monospace, monospace; font-size: 12px; }
+.paywall .key button { flex: none; padding: 0 16px; }
+.paywall .error { color: var(--danger); font-size: 12px; }
+@media (max-width: 520px) { .plans { grid-template-columns: 1fr; } }
 .row.end button { flex: none; }
 .pasted { position: absolute; z-index: 3; outline: 1px dashed rgb(11 122 117 / .6); cursor: move; touch-action: none; }
 .pasted:focus { outline: 2px solid #0b7a75; }

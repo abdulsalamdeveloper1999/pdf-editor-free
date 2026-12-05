@@ -39,4 +39,10 @@ const staticFiles = {
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), staticFiles],
+  build: {
+    rollupOptions: {
+      // the landing and legal pages are plain HTML; the editor lives at /app/
+      input: ['index.html', 'privacy.html', 'terms.html', 'app/index.html'],
+    },
+  },
 })

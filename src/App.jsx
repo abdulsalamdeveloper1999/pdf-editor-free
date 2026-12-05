@@ -3,6 +3,8 @@ import { getDocument } from "./pdfjs";
 import { PDFDocument } from "pdf-lib";
 import PdfPage, { Thumb, viewport } from "./PdfPage";
 import Signature from "./Signature";
+import Paywall from "./Paywall";
+import { FREE_DOWNLOADS, allowPro, freeLeft, licence, recheck } from "./pro";
 import { applyPastes } from "./paste";
 import { NOTE, applyAdditions, corners } from "./additions";
 import { appendPdf, arrangePages } from "./pages";
@@ -22,7 +24,6 @@ const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const ADD_SIZE = 14; // new text, in pt
 const ADD_COLOR = "#000000";
 const STAMP_WIDTH = 200; // new images and signatures, in pt
-const REPO = "https://github.com/abdulsalamdeveloper1999/pdf-editor-free";
 const PHONE = "(max-width: 700px), (max-height: 500px) and (pointer: coarse)"; // keep in sync with index.css
 
 // Everything the user has changed, as one value: each change is one undo step.
@@ -123,6 +124,8 @@ export default function App() {
   const [selected, setSelected] = useState(null); // id of the selected addition
   const [stamp, setStamp] = useState(null); // { bytes, ratio } image or signature to place
   const [signing, setSigning] = useState(false);
+  const [paywall, setPaywall] = useState(false);
+  useEffect(() => void recheck(), []);
   const [password, setPassword] = useState("");
   const [sheet, setSheet] = useState(false); // phone: the side panel, shown as a bottom sheet
 
@@ -293,6 +296,13 @@ export default function App() {
   // the document as it stands now: built if anything changed its content
   const edited = changed.length || pastes.length || redactions.length || adds.length || watermarks.length;
   const currentBytes = async () => (edited ? (await buildEdited()).bytes : original.current.slice());
+  // May this Pro work go ahead? Uses a free Pro download, or shows the paywall.
+  const proOk = () => {
+    const ok = allowPro();
+    if (!ok) setPaywall(true);
+    return ok;
+  };
+  const proNote = () => (freeLeft() < FREE_DOWNLOADS && !licence() ? ` (${freeLeft()} free Pro download${freeLeft() === 1 ? "" : "s"} left)` : "");
 
   // The one place an edited document is built. Preview and export MUST go
   // through this: a preview that used different inputs from the export is
@@ -530,6 +540,7 @@ export default function App() {
     } catch {
       return; // picker closed
     }
+    if (!proOk()) return;
     const opts = { find, replace, matchCase };
     const tools = { getDocument, ocrPage, fontBytes, jpeg: blackenJpeg };
     const [out, each] =
@@ -596,6 +607,8 @@ export default function App() {
         );
         return;
       }
+      const pro = redactions.length || redactTerms.length || watermarks.length || password || changed.some((it) => it.ocr);
+      if (pro && !proOk()) return setStatus("Not saved — this file uses Pro features");
       let bytes = await arrangePages(edited, order);
       if (password) bytes = await encryptPdf(bytes, password);
       const a = document.createElement("a");
@@ -616,7 +629,8 @@ export default function App() {
           (badAdds ? ` (${badAdds} added text${badAdds === 1 ? "" : "s"} in red can't be written in the bundled font)` : "") +
           (redactions.length ? `, ${redactions.length} redacted` : "") +
           (watermarks.length ? ", watermark removed" : "") +
-          (password ? ", password protected" : ""),
+          (password ? ", password protected" : "") +
+          (pro ? proNote() : ""),
       );
     } catch (err) {
       setStatus(`Could not save — ${err.message}`);
@@ -761,6 +775,15 @@ export default function App() {
           }
         }}
       />
+      {paywall && (
+        <Paywall
+          onClose={() => setPaywall(false)}
+          onUnlocked={() => {
+            setPaywall(false);
+            setStatus("Pro unlocked — thank you! Press Download again.");
+          }}
+        />
+      )}
       {signing && (
         <Signature
           onClose={() => setSigning(false)}
@@ -941,9 +964,9 @@ export default function App() {
               </ul>
               {status && <p className="note">{status}</p>}
               <p className="legal">
-                Your files never leave this device. <a href={`${REPO}/blob/main/PRIVACY.md`} target="_blank" rel="noreferrer">Privacy</a>
+                Your files never leave this device. <a href="privacy.html" target="_blank" rel="noreferrer">Privacy</a>
                 {" · "}
-                <a href={`${REPO}/blob/main/TERMS.md`} target="_blank" rel="noreferrer">Terms</a>
+                <a href="terms.html" target="_blank" rel="noreferrer">Terms</a>
               </p>
             </div>
           )}

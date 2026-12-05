@@ -2,12 +2,221 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PDF Editor Free</title>
+    <title>Free PDF Editor That Never Uploads Your Files | PDF Editor Free</title>
+    <meta name="description" content="Edit the real text in your PDFs, fill forms, sign, merge pages, redact and remove watermarks, all in your browser. Your files never leave your computer. Free, no sign-up." />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="theme-color" content="#0b7a75" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="PDF Editor Free: edit PDFs without uploading them" />
+    <meta property="og:description" content="Edit text, sign, fill forms, redact and merge PDFs in your browser. Your files never leave your computer." />
+    <meta name="twitter:card" content="summary" />
+    <link rel="stylesheet" href="/site/site.css" />
+    <script type="module" src="/site/landing.js"></script>
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
+    <header class="wrap nav">
+      <a class="brand" href="/">
+        <img src="/favicon.svg" width="28" height="28" alt="" />
+        PDF Editor Free
+      </a>
+      <a class="hide-sm" href="#features">Features</a>
+      <a class="hide-sm" href="#pricing">Pricing</a>
+      <a class="hide-sm" href="#faq">FAQ</a>
+      <a class="btn small" href="/app/">Open editor</a>
+    </header>
+
+    <main>
+      <div class="wrap hero">
+        <div>
+          <h1>Edit PDFs without <mark>uploading</mark> them.</h1>
+          <p class="lede">
+            Change the actual text, fill and sign forms, merge pages and redact, right in your browser. Your files never leave your
+            computer.
+          </p>
+          <div class="cta">
+            <a class="btn" href="/app/">Open the editor</a>
+            <small>Free, no sign-up, nothing to install</small>
+          </div>
+        </div>
+
+        <figure class="sheet" aria-label="A contract being edited in place">
+          <h3>Service Agreement</h3>
+          <p>
+            The Client agrees to pay <span class="was">$4,200</span> <span class="now">$4,800</span> for the work described in
+            Schedule A, within 30 days of each invoice.
+          </p>
+          <p>Payments go to account <span class="bar" title="Redacted"></span>, held by the Contractor.</p>
+          <p>Either party may end this agreement with 14 days' written notice.</p>
+          <div class="sign">
+            <div>
+              <svg width="150" height="40" viewBox="0 0 150 40" aria-hidden="true">
+                <path d="M4 30c10-22 18-24 16-6s8-14 14-10-2 16 6 12 10-18 16-14 0 14 8 10 12-12 20-8 6 8 14 4 18-6 24-4" fill="none" stroke="#111" stroke-width="2.2" stroke-linecap="round" />
+              </svg>
+              Signed by the Client
+            </div>
+            <div>Page 1 of 3</div>
+          </div>
+          <figcaption class="stamp">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
+            Edited on this computer
+          </figcaption>
+        </figure>
+      </div>
+
+      <section class="paper" id="privacy">
+        <div class="wrap">
+          <div class="head">
+            <h2>Your file stays where it is.</h2>
+            <p>
+              Most online PDF tools send your document to their servers to change it. This one does all the work inside your
+              browser, so contracts, IDs and medical letters stay on your machine.
+            </p>
+          </div>
+          <div class="route">
+            <div>
+              <h3>Opened on your computer</h3>
+              <p>The PDF is read straight from your disk into this browser tab. No upload, no account.</p>
+            </div>
+            <div>
+              <h3>Edited on your computer</h3>
+              <p>Text editing, text recognition for scans, redaction and passwords all run on your device.</p>
+            </div>
+            <div class="no">
+              <h3>Sent to a server</h3>
+              <p>Never. No tracking or analytics either, and nothing is kept once you close the tab.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="features">
+        <div class="wrap">
+          <div class="head">
+            <h2>Everything you open a PDF editor for.</h2>
+            <p>Most of it is free for good. A few heavy-duty tools are Pro, and you can try each one on your own files first.</p>
+          </div>
+          <div class="groups">
+            <div>
+              <h3>Edit</h3>
+              <ul>
+                <li><b>Change existing text</b><span>Click any line and type. It keeps the look of the original font.</span></li>
+                <li><b>Find and replace</b><span>Every match in the document at once.</span></li>
+                <li><b>Add text, images and signatures</b><span>Draw your signature or type it in a handwriting font.</span></li>
+                <li><b>Highlights and comments</b><span>Saved as standard notes any PDF reader shows.</span></li>
+                <li><b>Fill in forms</b><span>The fields stay fillable for whoever gets the file next.</span></li>
+              </ul>
+            </div>
+            <div>
+              <h3>Protect</h3>
+              <ul>
+                <li><b>True redaction <span class="pro">Pro</span></b><span>The text is removed from the file, not just covered with a black box.</span></li>
+                <li><b>Password protection <span class="pro">Pro</span></b><span>AES-256 encryption, so only people with the password can open it.</span></li>
+                <li><b>Remove watermarks <span class="pro">Pro</span></b><span>Click one and every copy of it, on every page, is gone.</span></li>
+                <li><b>Redact by search <span class="pro">Pro</span></b><span>Find a name or number and redact every place it appears.</span></li>
+              </ul>
+            </div>
+            <div>
+              <h3>Organise</h3>
+              <ul>
+                <li><b>Reorder, rotate and delete pages</b><span>Drag the thumbnails, or use the buttons under each one.</span></li>
+                <li><b>Merge PDFs</b><span>Add the pages of another file, form fields included.</span></li>
+                <li><b>Edit scanned pages <span class="pro">Pro</span></b><span>Text recognition (OCR) turns scans into text you can change and search.</span></li>
+                <li><b>Whole folders at once <span class="pro">Pro</span></b><span>Find and replace, or redact, across every PDF in a folder.</span></li>
+                <li><b>Works on your phone</b><span>The same editor fits a phone screen, upright or sideways.</span></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="paper" id="pricing">
+        <div class="wrap">
+          <div class="head">
+            <h2>Free to use. Pro when you need it.</h2>
+            <p>Your first three downloads that use Pro tools are free, so you can check the results before you pay.</p>
+          </div>
+          <div class="prices">
+            <div class="price free">
+              <h3>Free</h3>
+              <div class="amount">$0 <small>forever</small></div>
+              <p>Text editing, find and replace, signatures, forms, highlights, comments and all the page tools.</p>
+              <a class="btn quiet" href="/app/">Open the editor</a>
+            </div>
+            <!-- the Pro plans are filled in by landing.js from src/pro.js -->
+            <template id="plan">
+              <div class="price">
+                <h3></h3>
+                <div class="amount"><span></span> <small></small></div>
+                <p></p>
+                <a class="btn" target="_blank" rel="noreferrer">Get Pro</a>
+              </div>
+            </template>
+          </div>
+          <p class="prices-note">
+            Pro adds redaction, password protection, watermark removal, OCR for scanned pages and whole-folder work. Payment is
+            handled by Lemon Squeezy; your licence key arrives by email and unlocks Pro in the editor.
+          </p>
+        </div>
+      </section>
+
+      <section id="faq">
+        <div class="wrap"><div class="faq">
+          <div class="head"><h2>Questions</h2></div>
+          <details>
+            <summary>Are my files really never uploaded?</summary>
+            <p>
+              Yes. The editor runs entirely in your browser, and the PDF is never sent anywhere. The only thing that ever leaves your
+              device is a Pro licence key, checked once with our payment provider when you activate it.
+            </p>
+          </details>
+          <details>
+            <summary>Is it actually free?</summary>
+            <p>
+              Editing text, filling forms, signing, highlighting, commenting and the page tools are free with no limits and no
+              watermark on your file. Pro tools are free for your first three downloads.
+            </p>
+          </details>
+          <details>
+            <summary>What counts as a Pro download?</summary>
+            <p>
+              Downloading a file that uses redaction, a password, watermark removal or edits to scanned text, or running find and
+              replace or redaction on a folder. Each counts once, however many Pro tools it uses.
+            </p>
+          </details>
+          <details>
+            <summary>Can I edit scanned documents?</summary>
+            <p>Yes, with Pro. Text recognition reads the scan on your device, then you edit it like any other text.</p>
+          </details>
+          <details>
+            <summary>Which browsers does it work in?</summary>
+            <p>
+              Current desktop and phone browsers; it's tested most in Chrome and Edge. Working on a whole folder needs Chrome or Edge on
+              a computer.
+            </p>
+          </details>
+          <details>
+            <summary>How do I cancel a subscription?</summary>
+            <p>Use the link in your receipt email from Lemon Squeezy. Pro stays on until the end of the period you paid for.</p>
+          </details>
+        </div></div>
+      </section>
+
+      <section class="paper close">
+        <div class="wrap">
+          <h2>Open a PDF and change it in under a minute.</h2>
+          <a class="btn" href="/app/">Open the editor</a>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap">
+        <span>PDF Editor Free by asdevify</span>
+        <a href="/privacy.html">Privacy</a>
+        <a href="/terms.html">Terms</a>
+        <a href="https://github.com/abdulsalamdeveloper1999/pdf-editor-free/issues">Contact</a>
+      </div>
+    </footer>
   </body>
 </html>
