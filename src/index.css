@@ -355,3 +355,5 @@ dialog.paywall { width: min(560px, calc(100vw - 24px)); }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; }
 }
+.brand { text-decoration: none; }
+.drop .notice.resume { border-radius: 10px; margin-bottom: 10px; text-align: left; }

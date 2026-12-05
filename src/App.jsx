@@ -6,6 +6,7 @@ import Signature from "./Signature";
 import Paywall from "./Paywall";
 import { FREE_DOWNLOADS, allowPro, freeLeft, licence, recheck } from "./pro";
 import { track } from "./track";
+import { clearSession, loadSession, saveSession } from "./session";
 import { applyPastes } from "./paste";
 import { NOTE, applyAdditions, corners } from "./additions";
 import { appendPdf, arrangePages } from "./pages";
@@ -129,6 +130,8 @@ export default function App() {
   useEffect(() => void recheck(), []);
   const [password, setPassword] = useState("");
   const [sheet, setSheet] = useState(false); // phone: the side panel, shown as a bottom sheet
+  const [resume, setResume] = useState(null); // auto-saved session offered on the start screen
+  const downloaded = useRef(null); // the edits as last downloaded (or as opened)
   const [toast, setToast] = useState(null); // { text, at, entry, now }: a short note with Undo for `entry`
   const [skipMark, setSkipMark] = useState(-1); // docId whose watermark banner was dismissed
   const toastAt = toast?.at; // the timer restarts per toast, not when it notes its state
@@ -179,14 +182,16 @@ export default function App() {
   const rotOf = (i) => order.find((o) => o.i === i)?.rot ?? 0;
   const vpOf = (i) => viewport(pages[i].page, SCALE * zoom, rotOf(i));
 
-  async function open(file) {
-    if (!file) return;
+  const open = async (file) => file && load(new Uint8Array(await file.arrayBuffer()), file.name);
+
+  // `now`: edits to put back, from the auto-saved session
+  async function load(bytes, fileName, now) {
     setStatus("Loading…");
+    setResume(null);
     const seq = ++opened.current;
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
       original.current = bytes.slice();
-      name.current = file.name;
+      name.current = fileName;
       const task = getDocument({ data: bytes });
       const pdf = await task.promise;
       const out = [];
@@ -199,7 +204,9 @@ export default function App() {
       preview.current = null;
       built.current = null;
       setPages(out);
-      setHist({ past: [], now: { ...EMPTY, order: out.map((p, i) => ({ i, rot: 0 })) }, future: [] });
+      const start = now ?? { ...EMPTY, order: out.map((p, i) => ({ i, rot: 0 })) };
+      downloaded.current = now ? null : start; // restored edits count as not downloaded
+      setHist({ past: [], now: start, future: [] });
       setFailed(new Set());
       setPlaced({});
       setStale(false);
@@ -661,6 +668,7 @@ export default function App() {
       a.download = `${name.current.replace(/\.pdf$/i, "")}-edited.pdf`;
       a.click();
       URL.revokeObjectURL(a.href);
+      downloaded.current = hist.now;
       const badAdds = adds.filter((x) => bad.includes(x.id)).length;
       const badEdits = bad.length - badAdds;
       setStatus(
@@ -685,6 +693,25 @@ export default function App() {
   const pagesChanged = order.length !== baseCount.current || order.some((o, k) => o.i !== k || o.rot);
   const changes = changed.length + pastes.length + redactions.length + adds.length + watermarks.length + fieldCount + (pagesChanged ? 1 : 0);
   const canSave = changes || redactTerms.length || password;
+
+  // Auto-save the open file and its edits in this browser, a moment after each change.
+  useEffect(() => {
+    if (!pages.length) return undefined;
+    const t = setTimeout(() => saveSession({ name: name.current, bytes: original.current, now: hist.now }), 500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hist.now, docId]);
+  useEffect(() => {
+    loadSession().then((s) => s && setResume((r) => r ?? s));
+  }, []);
+  // Leaving (the logo link, closing or reloading the tab) asks first while edits aren't downloaded.
+  const unsaved = changes > 0 && hist.now !== downloaded.current;
+  useEffect(() => {
+    if (!unsaved) return undefined;
+    const warn = (e) => e.preventDefault();
+    addEventListener("beforeunload", warn);
+    return () => removeEventListener("beforeunload", warn);
+  }, [unsaved]);
 
   const zoomBy = (dir) =>
     setZoom((z) => (dir > 0 ? ZOOMS.find((n) => n > z + 0.01) : ZOOMS.findLast((n) => n < z - 0.01)) ?? z);
@@ -839,14 +866,14 @@ export default function App() {
       )}
 
       <header className="top">
-        <div className="brand">
+        <a className="brand" href="/" title="PDF Editor Free home">
           <svg className="mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <rect width="24" height="24" rx="6" fill="currentColor" />
             <path d="M8 6h5.5L17 9.5V18H8z" fill="#fff" />
             <path d="M10 12.5h5M10 15h3.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
           </svg>
           <span className="name">PDF Editor Free</span>
-        </div>
+        </a>
         {pages.length > 0 && (
           <div className="doc">
             <b title={name.current}>{name.current}</b>
@@ -1019,6 +1046,13 @@ export default function App() {
           {!pages.length && (
             <div className={`drop${dragging ? " over" : ""}`}>
               <Icon name="file" />
+              {resume && (
+                <div className="notice resume">
+                  <span>Continue editing <b>{resume.name}</b>?</span>
+                  <button className="primary" onClick={() => load(resume.bytes, resume.name, resume.now)}>Continue</button>
+                  <button onClick={() => { setResume(null); clearSession(); }}>Discard</button>
+                </div>
+              )}
               <h2>Open a PDF to start editing</h2>
               <p>Drop a file anywhere in this window, or choose one from your computer.</p>
               <button className="primary" onClick={() => fileRef.current.click()}>
