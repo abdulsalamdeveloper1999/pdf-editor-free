@@ -16,6 +16,8 @@ const FILES = {
   'tesseract/tesseract-core-simd-lstm.wasm.js': 'node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm.js',
   'tesseract/eng.traineddata.gz': 'node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz',
   ...Object.fromEntries(FONTS.map((f) => [`fonts/${f.file}`, f.src])),
+  // typed signatures; not a scan-matching candidate, so not in FONTS
+  'fonts/DancingScript_400Regular.ttf': 'node_modules/@expo-google-fonts/dancing-script/400Regular/DancingScript_400Regular.ttf',
 }
 const types = { js: 'text/javascript', ttf: 'font/ttf', wasm: 'application/wasm' }
 const staticFiles = {

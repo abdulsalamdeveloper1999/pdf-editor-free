@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getDocument } from "./pdfjs";
 import { PDFDocument } from "pdf-lib";
-import PdfPage from "./PdfPage";
+import PdfPage, { Thumb, viewport } from "./PdfPage";
+import Signature from "./Signature";
 import { applyPastes } from "./paste";
+import { NOTE, applyAdditions, corners } from "./additions";
+import { appendPdf, arrangePages } from "./pages";
+import { encryptPdf } from "./encrypt";
 import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
@@ -13,7 +17,58 @@ import { countMatches, replaceMatches } from "./text";
 import { editFor, readPage, writeEdits } from "./edits";
 import { inFolder, redactInPdf, replaceInPdf } from "./batch";
 
-const SCALE = 1.5;
+const SCALE = 1.5; // 100% zoom, in CSS px per PDF unit
+const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+const ADD_SIZE = 14; // new text, in pt
+const ADD_COLOR = "#000000";
+const STAMP_WIDTH = 200; // new images and signatures, in pt
+const PHONE = "(max-width: 700px)";
+
+// Everything the user has changed, as one value: each change is one undo step.
+const EMPTY = { edits: {}, pastes: [], redactions: [], redactTerms: [], adds: [], fields: {}, order: [] };
+
+// A page's fillable form fields, as pdf.js reads them.
+async function readFields(page) {
+  return (await page.getAnnotations())
+    .filter((a) => a.annotationType === 20 && a.fieldName && !a.pushButton && a.fieldType !== "Sig" && !a.hidden)
+    .map((a) => {
+      const kind = a.checkBox ? "check" : a.radioButton ? "radio" : a.fieldType === "Ch" ? "choice" : "text";
+      const on = a.checkBox ? a.exportValue : a.buttonValue;
+      // pdf-lib selects choices by their shown text
+      const pick = [a.fieldValue].flat()[0];
+      const value =
+        kind === "check" ? a.fieldValue === on
+        : kind === "choice" ? (a.options.find((o) => o.exportValue === pick)?.displayValue ?? "")
+        : (a.fieldValue ?? "");
+      return {
+        id: a.id, name: a.fieldName, kind, on, value, rect: a.rect,
+        options: a.options?.map((o) => o.displayValue), multiLine: a.multiLine, readOnly: a.readOnly,
+      };
+    });
+}
+const loadPage = async (page, num) => ({ num, page, ...(await readPage(page, num)), fields: await readFields(page) });
+
+// A picked picture as PNG/JPEG bytes pdf-lib can embed. JPEGs are redrawn so a
+// phone photo's orientation tag is applied; other formats (SVG, WebP, GIF…)
+// become PNG. Decoded by an <img>, which reads every format the browser shows.
+async function imageBytes(file) {
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  try {
+    await img.decode();
+  } finally {
+    URL.revokeObjectURL(img.src);
+  }
+  const [w, h] = [img.naturalWidth || 600, img.naturalHeight || 600]; // an SVG may have no size of its own
+  const ratio = h / w;
+  if (file.type === "image/png") return { bytes: new Uint8Array(await file.arrayBuffer()), ratio };
+  const c = document.createElement("canvas");
+  [c.width, c.height] = [w, h];
+  c.getContext("2d").drawImage(img, 0, 0, w, h);
+  const jpeg = file.type === "image/jpeg";
+  const blob = await new Promise((ok) => c.toBlob(ok, jpeg ? "image/jpeg" : "image/png", 0.92));
+  return { bytes: new Uint8Array(await blob.arrayBuffer()), ratio };
+}
 
 // One line per file in a folder run's results.
 function folderLine(kind, r) {
@@ -34,7 +89,8 @@ function folderLine(kind, r) {
 
 export default function App() {
   const [pages, setPages] = useState([]);
-  const [edits, setEdits] = useState({});
+  const [hist, setHist] = useState({ past: [], now: EMPTY, future: [] });
+  const { edits, pastes, redactions, redactTerms, adds, fields, order } = hist.now;
   const [find, setFind] = useState("");
   const [replace, setReplace] = useState("");
   const [matchCase, setMatchCase] = useState(false);
@@ -49,13 +105,59 @@ export default function App() {
   const preview = useRef(null); // pdf.js loading task of the edited file currently on screen
   const built = useRef(null); // the exact bytes the canvas was rendered from
   const [docId, setDocId] = useState(0);
-  const [pastes, setPastes] = useState([]);
   const [clip, setClip] = useState(null); // copied region; kept across opening another PDF
-  const [mode, setMode] = useState(null); // "copy" | "paste" | "redact" | null
-  const [redactions, setRedactions] = useState([]); // { id, pageIndex, left, bottom, right, top }
-  const [redactTerms, setRedactTerms] = useState([]); // { find, matchCase } from Redact matches
+  const [mode, setMode] = useState(null); // a TOOLS id
   const [batch, setBatch] = useState(null); // per-file results of Replace in folder
   const opened = useRef(0); // bumps per open, so a slow OCR never lands on the next file
+  const [zoom, setZoom] = useState(1);
+  const [current, setCurrent] = useState(1); // page most in view
+  const [dragging, setDragging] = useState(false);
+  const mainRef = useRef(null);
+  const fileRef = useRef(null);
+  const findRef = useRef(null);
+  const imageRef = useRef(null);
+  const mergeRef = useRef(null);
+  const baseCount = useRef(0); // pages in the file as opened
+  const [draft, setDraft] = useState(null); // new text or comment being typed, not yet a change
+  const [selected, setSelected] = useState(null); // id of the selected addition
+  const [stamp, setStamp] = useState(null); // { bytes, ratio } image or signature to place
+  const [signing, setSigning] = useState(false);
+  const [password, setPassword] = useState("");
+  const [sheet, setSheet] = useState(false); // phone: the side panel, shown as a bottom sheet
+
+  // One undo step per call; a call that changes nothing adds none.
+  const change = useCallback(
+    (fn) =>
+      setHist((h) => {
+        const now = fn(h.now);
+        if (now === h.now) return h;
+        setStale(true);
+        return { past: [...h.past, h.now], now, future: [] };
+      }),
+    [],
+  );
+  const setter = (key) => (fn) =>
+    change((d) => {
+      const v = typeof fn === "function" ? fn(d[key]) : fn;
+      return v === d[key] ? d : { ...d, [key]: v };
+    });
+  const setEdits = setter("edits");
+  const setOrder = setter("order");
+  const setFields = setter("fields");
+  const step = (back) =>
+    setHist((h) => {
+      const [from, to] = back ? [h.past, h.future] : [h.future, h.past];
+      if (!from.length) return h;
+      setStale(true);
+      const now = back ? from.at(-1) : from[0];
+      const rest = back ? from.slice(0, -1) : from.slice(1);
+      return back ? { past: rest, now, future: [h.now, ...to] } : { past: [...to, h.now], now, future: rest };
+    });
+  const undo = () => step(true);
+  const redo = () => step(false);
+
+  const rotOf = (i) => order.find((o) => o.i === i)?.rot ?? 0;
+  const vpOf = (i) => viewport(pages[i].page, SCALE * zoom, rotOf(i));
 
   async function open(file) {
     if (!file) return;
@@ -68,50 +170,30 @@ export default function App() {
       const task = getDocument({ data: bytes });
       const pdf = await task.promise;
       const out = [];
-      for (let n = 1; n <= pdf.numPages; n++) {
-        const page = await pdf.getPage(n);
-        const vp = page.getViewport({ scale: SCALE });
-        out.push({ num: n, page, vp, ...(await readPage(page, n)) });
-      }
+      for (let n = 1; n <= pdf.numPages; n++) out.push(await loadPage(await pdf.getPage(n), n));
       basePages.current = out.map((p) => p.page);
+      baseCount.current = out.length;
       // free the previous file's documents
       for (const t of [baseTask.current, preview.current]) t?.destroy().catch(() => {});
       baseTask.current = task;
       preview.current = null;
       built.current = null;
       setPages(out);
-      setEdits({});
+      setHist({ past: [], now: { ...EMPTY, order: out.map((p, i) => ({ i, rot: 0 })) }, future: [] });
       setFailed(new Set());
       setPlaced({});
       setStale(false);
-      setPastes([]);
-      setRedactions([]);
-      setRedactTerms([]);
+      setDraft(null);
+      setSelected(null);
+      setPassword("");
       setDocId((d) => d + 1);
       setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}`);
+      // a phone opens the page at the width of the screen
+      if (matchMedia(PHONE).matches) setZoom(fitZoom(out[0].page, 0) ?? 1);
 
-      // Scanned pages (or scanned parts of pages) are read with OCR, one at a time.
-      const scanned = [];
-      for (const p of out) if (await needsOcr(p.page, p.items)) scanned.push(p);
-      try {
-        for (const [k, p] of scanned.entries()) {
-          setStatus(`Reading scanned page ${p.num} (${k + 1} of ${scanned.length})…`);
-          const { items, styles } = await ocrPage(p.page, p.num);
-          if (seq !== opened.current) return;
-          setPages((prev) =>
-            prev.map((q) =>
-              q.num === p.num
-                ? { ...q, items: mergeOcr(q.items, items), styles: { ...q.styles, ...styles } }
-                : q,
-            ),
-          );
-        }
-        if (scanned.length)
-          setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}, ${scanned.length} scanned (read with OCR)`);
-      } catch (err) {
-        if (seq === opened.current) setStatus(`Could not read scanned pages — ${err.message}`);
-        console.error(err);
-      }
+      const scanned = await readScans(out, seq);
+      if (scanned && seq === opened.current)
+        setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}, ${scanned} scanned (read with OCR)`);
     } catch (err) {
       if (seq !== opened.current) return;
       setPages([]);
@@ -119,13 +201,62 @@ export default function App() {
     }
   }
 
-  const onEdit = useCallback((id, text) => {
-    setEdits((prev) => {
-      if (prev[id] === text) return prev;
-      setStale(true);
-      return { ...prev, [id]: text };
-    });
-  }, []);
+  // Scanned pages (or scanned parts of pages) are read with OCR, one at a time.
+  // Returns how many were read.
+  async function readScans(list, seq) {
+    const scanned = [];
+    for (const p of list) if (await needsOcr(p.page, p.items)) scanned.push(p);
+    try {
+      for (const [k, p] of scanned.entries()) {
+        setStatus(`Reading scanned page ${p.num} (${k + 1} of ${scanned.length})…`);
+        const { items, styles } = await ocrPage(p.page, p.num);
+        if (seq !== opened.current) return 0;
+        setPages((prev) =>
+          prev.map((q) =>
+            q.num === p.num ? { ...q, items: mergeOcr(q.items, items), styles: { ...q.styles, ...styles } } : q,
+          ),
+        );
+      }
+    } catch (err) {
+      if (seq === opened.current) setStatus(`Could not read scanned pages — ${err.message}`);
+      console.error(err);
+      return 0;
+    }
+    return scanned.length;
+  }
+
+  // Adds every page of another PDF at the end.
+  async function addPdf(file) {
+    if (!file) return;
+    const seq = opened.current;
+    try {
+      setStatus(`Adding ${file.name}…`);
+      const bytes = await appendPdf(original.current, new Uint8Array(await file.arrayBuffer()));
+      const task = getDocument({ data: bytes.slice() });
+      const pdf = await task.promise;
+      const proxies = [];
+      for (let n = 1; n <= pdf.numPages; n++) proxies.push(await pdf.getPage(n));
+      const added = [];
+      for (let n = pages.length + 1; n <= pdf.numPages; n++) added.push(await loadPage(proxies[n - 1], n));
+      if (seq !== opened.current) return task.destroy();
+      original.current = bytes;
+      const old = baseTask.current;
+      baseTask.current = task;
+      basePages.current = proxies;
+      setTimeout(() => old?.destroy().catch(() => {}), 2000); // the next render moves off its pages
+      setPages((prev) => [...prev, ...added]);
+      setOrder((o) => [...o, ...added.map((p) => ({ i: p.num - 1, rot: 0 }))]);
+      setStatus(`Added ${added.length} page${added.length === 1 ? "" : "s"} from ${file.name}`);
+      await readScans(added, seq);
+    } catch (err) {
+      setStatus(`Could not add ${file.name} — ${err.message}`);
+    }
+  }
+
+  const onEdit = useCallback(
+    (id, text) => change((d) => (d.edits[id] === text ? d : { ...d, edits: { ...d.edits, [id]: text } })),
+    [change],
+  );
 
   // Text under a redaction box is going away: it can't be edited or found.
   const covered = (it) => {
@@ -138,11 +269,12 @@ export default function App() {
         b.left < box.right && box.left < b.right && b.bottom < box.top && box.bottom < b.top,
     );
   };
-  const allItems = useMemo(
-    () => pages.flatMap((p) => p.items).filter((it) => !covered(it)),
+  // what Find and Replace work on: text of the pages being kept
+  const allItems = useMemo(() => {
+    const kept = new Set(order.map((o) => o.i));
+    return pages.flatMap((p) => p.items).filter((it) => kept.has(it.page - 1) && !covered(it));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pages, redactions],
-  );
+  }, [pages, redactions, order]);
   const textOf = (it) => edits[it.id] ?? it.str;
 
   const matches = useMemo(() => {
@@ -163,7 +295,8 @@ export default function App() {
   // exactly the bug this replaced.
   const buildEdited = async () => {
     const r = await writeEdits(original.current, editList(), fontBytes);
-    let bytes = await applyPastes(r.bytes, pastes);
+    const added = await applyAdditions(await applyPastes(r.bytes, pastes), adds, fields, fontBytes);
+    let bytes = added.bytes;
     let cut = [];
     if (redactions.length || redactTerms.length) {
       const doc = await PDFDocument.load(bytes);
@@ -172,22 +305,83 @@ export default function App() {
       for (const t of redactTerms) scrubStrings(doc, t.find, t.matchCase);
       bytes = await savePdf(doc);
     }
-    return { ...r, failed: [...r.failed, ...cut], bytes };
+    return { ...r, failed: [...r.failed, ...added.failed, ...cut], bytes };
   };
 
-  const changeRedactions = (fn) => {
-    setRedactions(fn);
-    setStale(true);
-  };
+  const changeRedactions = setter("redactions");
+  const changePastes = setter("pastes");
+  const changeAdds = setter("adds");
+  const patchAdd = (id, patch) =>
+    changeAdds((prev) =>
+      prev.map((a) => (a.id !== id || Object.entries(patch).every(([k, v]) => a[k] === v) ? a : { ...a, ...patch })),
+    );
+  const removeAdd = (id) => changeAdds((prev) => prev.filter((a) => a.id !== id));
 
-  const changePastes = (fn) => {
-    setPastes(fn);
-    setStale(true);
-  };
+  // A screen-pixel drag, as a move in the page's own units.
+  function pdfDelta(pageIndex, dx, dy) {
+    const vp = vpOf(pageIndex);
+    const [x0, y0] = vp.convertToPdfPoint(0, 0);
+    const [x1, y1] = vp.convertToPdfPoint(dx, dy);
+    return [x1 - x0, y1 - y0];
+  }
+  function moveAdd(id, dx, dy) {
+    const a = adds.find((x) => x.id === id);
+    const [mx, my] = pdfDelta(a.pageIndex, dx, dy);
+    patchAdd(id, a.kind === "highlight"
+      ? { left: a.left + mx, right: a.right + mx, bottom: a.bottom + my, top: a.top + my }
+      : { x: a.x + mx, y: a.y + my });
+  }
+  // Image corner dragged by dx screen px: scales it, its top-left corner on screen staying put.
+  function resizeAdd(id, dx) {
+    const a = adds.find((x) => x.id === id);
+    const vp = vpOf(a.pageIndex);
+    const topLeft = (b) => {
+      const v = corners(b).map(([x, y]) => vp.convertToViewportPoint(x, y));
+      return [Math.min(...v.map((p) => p[0])), Math.min(...v.map((p) => p[1])), Math.max(...v.map((p) => p[0]))];
+    };
+    const [l0, t0, r0] = topLeft(a);
+    const k = Math.max(8, r0 - l0 + dx) / (r0 - l0);
+    const b = { ...a, w: a.w * k, h: a.h * k };
+    const [l1, t1] = topLeft(b);
+    const [mx, my] = pdfDelta(a.pageIndex, l0 - l1, t0 - t1);
+    patchAdd(id, { w: b.w, h: b.h, x: a.x + mx, y: a.y + my });
+  }
+
+  // A click on the page with a click tool.
+  function onPoint(pageIndex, vx, vy) {
+    if (mode === "paste") return place(pageIndex, vx, vy);
+    const vp = vpOf(pageIndex);
+    const rot = (pages[pageIndex].page.rotate + rotOf(pageIndex)) % 360; // so it reads upright here
+    const [cx, cy] = vp.convertToPdfPoint(vx, vy);
+    setMode(null);
+    if (mode === "addtext") {
+      const [x, y] = vp.convertToPdfPoint(vx, vy + ADD_SIZE * vp.scale); // click = top-left
+      setDraft({ kind: "text", pageIndex, x, y, size: ADD_SIZE, color: ADD_COLOR, rot });
+    } else if (mode === "comment") {
+      setDraft({ kind: "comment", pageIndex, x: cx - NOTE / 2, y: cy + NOTE / 2 });
+    } else if (stamp) {
+      const [w, h] = [STAMP_WIDTH, STAMP_WIDTH * stamp.ratio];
+      const c = corners({ x: 0, y: 0, w, h, rot });
+      const id = crypto.randomUUID();
+      changeAdds((prev) => [
+        ...prev,
+        { id, kind: "image", pageIndex, x: cx - (c[0][0] + c[2][0]) / 2, y: cy - (c[0][1] + c[2][1]) / 2, w, h, rot, bytes: stamp.bytes },
+      ]);
+      setSelected(id);
+    }
+  }
+  // The new text or comment is done: it becomes a change if anything was typed.
+  function onDraft(text) {
+    const d = draft;
+    setDraft(null);
+    if (!d || !text.trim()) return;
+    const { kind, ...rest } = d;
+    changeAdds((prev) => [...prev, { id: crypto.randomUUID(), kind, ...rest, text }]);
+  }
 
   // A box dragged on the page: a redaction, or a region to copy.
   async function onArea(pageIndex, [x0, y0, x1, y1]) {
-    const vp = pages[pageIndex].vp;
+    const vp = vpOf(pageIndex);
     const [ax, ay] = vp.convertToPdfPoint(x0, y0);
     const [bx, by] = vp.convertToPdfPoint(x1, y1);
     const box = {
@@ -201,10 +395,14 @@ export default function App() {
       changeRedactions((prev) => [...prev, { id: crypto.randomUUID(), pageIndex, ...box }]);
       return;
     }
+    if (mode === "highlight") {
+      changeAdds((prev) => [...prev, { id: crypto.randomUUID(), kind: "highlight", pageIndex, ...box }]);
+      return;
+    }
     setMode(null);
     // Copy from what the page shows now (edits, pastes and redactions included).
     const bytes =
-      changed.length || pastes.length || redactions.length
+      changed.length || pastes.length || redactions.length || adds.length
         ? (await buildEdited()).bytes
         : original.current.slice();
     setClip({ bytes, pageIndex, box });
@@ -213,7 +411,7 @@ export default function App() {
 
   // Drop the clip centred on a viewport point, or move an existing paste there.
   function place(pageIndex, vx, vy, id) {
-    const [cx, cy] = pages[pageIndex].vp.convertToPdfPoint(vx, vy);
+    const [cx, cy] = vpOf(pageIndex).convertToPdfPoint(vx, vy);
     changePastes((prev) => {
       const old = prev.find((q) => q.id === id);
       const c = old?.clip ?? clip;
@@ -240,6 +438,7 @@ export default function App() {
         ...list.map((e) => e.pageIndex),
         ...pastes.map((q) => q.pageIndex),
         ...redactions.map((b) => b.pageIndex),
+        ...adds.map((a) => a.pageIndex),
       ]);
       const fresh = [];
       if (!dirty.size) built.current = null; // nothing edited: no old build to reuse
@@ -287,7 +486,7 @@ export default function App() {
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [edits, pastes, redactions, docId]);
+  }, [hist.now, docId]);
 
   const jump = (id) =>
     document
@@ -302,7 +501,7 @@ export default function App() {
         const r = replaceMatches(cur, find, replace, matchCase);
         if (r !== cur) next[it.id] = r;
       }
-      return next;
+      return Object.keys(next).length === Object.keys(prev).length && Object.keys(next).every((k) => next[k] === prev[k]) ? prev : next;
     });
   }
 
@@ -342,7 +541,7 @@ export default function App() {
     try {
       setStatus("Finding matches to redact…");
       const bytes =
-        changed.length || pastes.length || redactions.length
+        changed.length || pastes.length || redactions.length || adds.length
           ? (await buildEdited()).bytes
           : original.current.slice();
       const { boxes, matches: placed, unplaced } = findText(await PDFDocument.load(bytes), find, matchCase);
@@ -352,8 +551,7 @@ export default function App() {
       // scanned pages: the words are only in the OCR lines
       const scan = allItems.filter((it) => it.ocr).flatMap((it) => ocrMatchBoxes(it, find, matchCase));
       const add = [...boxes, ...scan].map((b) => ({ ...b, id: crypto.randomUUID() }));
-      changeRedactions((prev) => [...prev, ...add]);
-      setRedactTerms((prev) => [...prev, { find, matchCase }]);
+      change((d) => ({ ...d, redactions: [...d.redactions, ...add], redactTerms: [...d.redactTerms, { find, matchCase }] }));
       setStatus(
         `${add.length} box${add.length === 1 ? "" : "es"} added over "${find}"` +
           (scan.length ? ` (${scan.length} on scanned pages, placed from OCR — check them)` : "") +
@@ -371,7 +569,7 @@ export default function App() {
       // Download exactly what the canvas is showing. Rebuilding here is what
       // let the export drift from the preview before.
       const {
-        bytes,
+        bytes: edited,
         failed: bad,
         placed: moved,
       } = !stale && built.current ? built.current : await buildEdited();
@@ -385,6 +583,8 @@ export default function App() {
         );
         return;
       }
+      let bytes = await arrangePages(edited, order);
+      if (password) bytes = await encryptPdf(bytes, password);
       const a = document.createElement("a");
       a.href = URL.createObjectURL(
         new Blob([bytes.slice()], { type: "application/pdf" }),
@@ -392,12 +592,17 @@ export default function App() {
       a.download = `${name.current.replace(/\.pdf$/i, "")}-edited.pdf`;
       a.click();
       URL.revokeObjectURL(a.href);
+      const badAdds = adds.filter((x) => bad.includes(x.id)).length;
+      const badEdits = bad.length - badAdds;
       setStatus(
-        (bad.length
-          ? `Saved — ${list.length - bad.length} of ${list.length} edits written; ${bad.length} marked red`
+        (badEdits
+          ? `Saved — ${list.length - badEdits} of ${list.length} edits written; ${badEdits} marked red`
           : `Saved — ${list.length} edit${list.length === 1 ? "" : "s"} written`) +
           (pastes.length ? `, ${pastes.length} pasted` : "") +
-          (redactions.length ? `, ${redactions.length} redacted` : ""),
+          (adds.length ? `, ${adds.length} added` : "") +
+          (badAdds ? ` (${badAdds} added text${badAdds === 1 ? "" : "s"} in red can't be written in the bundled font)` : "") +
+          (redactions.length ? `, ${redactions.length} redacted` : "") +
+          (password ? ", password protected" : ""),
       );
     } catch (err) {
       setStatus(`Could not save — ${err.message}`);
@@ -405,160 +610,471 @@ export default function App() {
     }
   }
 
+  const fieldCount = Object.keys(fields).length;
+  const pagesChanged = order.length !== baseCount.current || order.some((o, k) => o.i !== k || o.rot);
+  const changes = changed.length + pastes.length + redactions.length + adds.length + fieldCount + (pagesChanged ? 1 : 0);
+  const canSave = changes || redactTerms.length || password;
+
+  const zoomBy = (dir) =>
+    setZoom((z) => (dir > 0 ? ZOOMS.find((n) => n > z + 0.01) : ZOOMS.findLast((n) => n < z - 0.01)) ?? z);
+  // the zoom at which `page` fills the width of the view
+  function fitZoom(page, rot) {
+    const m = mainRef.current;
+    const pad = parseFloat(getComputedStyle(m).paddingLeft) * 2;
+    return page && (m.clientWidth - pad) / viewport(page, SCALE, rot).width;
+  }
+  function fitWidth() {
+    const o = order[current - 1];
+    const z = o && fitZoom(pages[o.i].page, o.rot);
+    if (z) setZoom(z);
+  }
+  const movePage = (from, to) =>
+    setOrder((prev) => {
+      if (to < 0 || to >= prev.length || to === from) return prev;
+      const next = [...prev];
+      next.splice(to, 0, ...next.splice(from, 1));
+      return next;
+    });
+  const goTo = (n) =>
+    mainRef.current?.querySelector(`[data-page="${n}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" });
+  // the page that fills the top third of the view
+  function onScroll(e) {
+    const m = e.currentTarget;
+    const line = m.scrollTop + m.clientHeight / 3;
+    let n = 1;
+    for (const el of m.querySelectorAll(".page")) if (el.offsetTop <= line) n = +el.dataset.page;
+    if (n !== current) setCurrent(n);
+  }
+
+  // Cmd/Ctrl+O open, +S download, +F find; Esc leaves the current tool.
+  const keys = useRef(null);
+  keys.current = (e) => {
+    const cmd = e.metaKey || e.ctrlKey;
+    const k = e.key.toLowerCase();
+    // inside a field, undo is the field's own
+    const typing = e.target.closest?.("input, textarea, select, [contenteditable]");
+    if (cmd && k === "z" && !typing && pages.length) e.shiftKey ? redo() : undo();
+    else if (cmd && k === "y" && !typing && pages.length) redo();
+    else if (cmd && k === "o") fileRef.current?.click();
+    else if (cmd && k === "s" && canSave) save();
+    else if (cmd && k === "f" && pages.length) findRef.current?.select();
+    else if (e.key === "Escape" && (mode || selected)) {
+      setMode(null);
+      setSelected(null);
+    }
+    else return;
+    e.preventDefault();
+  };
+  useEffect(() => {
+    const on = (e) => keys.current(e);
+    window.addEventListener("keydown", on);
+    return () => window.removeEventListener("keydown", on);
+  }, []);
+
+  const mac = /Mac/.test(navigator.platform);
+  const key = (k) => (mac ? `⌘${k}` : `Ctrl+${k}`);
+  const TOOLS = [
+    { id: null, label: "Edit text", icon: "text", hint: "Click any text on the page to change it. Press Enter when done." },
+    { id: "addtext", label: "Add text", icon: "addtext", hint: "Click where the new text goes, then type. Drag it to move it." },
+    { id: "image", label: "Image", icon: "image", hint: "Click where the picture goes. Drag it to move it; drag its corner to resize.", pick: () => imageRef.current.click() },
+    { id: "sign", label: "Sign", icon: "sign", hint: "Click where your signature goes. Drag it to move it; drag its corner to resize.", pick: () => setSigning(true) },
+    { id: "highlight", label: "Highlight", icon: "highlight", hint: "Drag over the text to highlight. Click a highlight to delete it." },
+    { id: "comment", label: "Comment", icon: "comment", hint: "Click where the note goes, then type it." },
+    { id: "copy", label: "Copy area", icon: "copy", hint: "Drag a box around the part of the page to copy." },
+    { id: "paste", label: "Paste", icon: "paste", off: !clip, hint: "Click where the copied area goes. Drag it to move it; select it and press Delete to remove it." },
+    { id: "redact", label: "Redact", icon: "redact", hint: "Drag over anything that must go. It is removed from the file, not just covered. Select a box and press Delete to undo it." },
+  ];
+  const tool = TOOLS.find((t) => t.id === mode) ?? TOOLS[0];
+
   return (
-    <div className="app">
-      <aside>
-        <h1>PDF Editor Free</h1>
-        <label className="file">
-          Open PDF
-          <input
-            type="file"
-            accept="application/pdf"
-            onChange={(e) => open(e.target.files[0])}
-          />
-        </label>
-
-        <button
-          onClick={() => setMode(mode === "copy" ? null : "copy")}
-          disabled={!pages.length}
-        >
-          {mode === "copy" ? "Cancel copy" : "Copy region"}
-        </button>
-        <button
-          onClick={() => setMode(mode === "paste" ? null : "paste")}
-          disabled={!clip || !pages.length}
-        >
-          {mode === "paste" ? "Cancel paste" : "Paste"}
-        </button>
-
-        <button
-          onClick={() => setMode(mode === "redact" ? null : "redact")}
-          disabled={!pages.length}
-        >
-          {mode === "redact" ? "Done redacting" : "Redact area"}
-        </button>
-
-        <input
-          placeholder="Find"
-          value={find}
-          onChange={(e) => setFind(e.target.value)}
+    <div
+      className={`app${pages.length ? "" : " welcome"}`}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return; // a thumbnail being moved
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(e) => !e.relatedTarget && setDragging(false)}
+      onDrop={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        setDragging(false);
+        const f = [...e.dataTransfer.files].find((x) => /pdf$/i.test(x.type) || /\.pdf$/i.test(x.name));
+        if (f) open(f);
+        else setStatus("That isn't a PDF. Drop a .pdf file to open it.");
+      }}
+    >
+      <input ref={fileRef} type="file" accept="application/pdf" hidden onChange={(e) => open(e.target.files[0])} />
+      <input
+        ref={mergeRef}
+        type="file"
+        accept="application/pdf"
+        hidden
+        onChange={(e) => {
+          addPdf(e.target.files[0]);
+          e.target.value = ""; // the same file can be added again
+        }}
+      />
+      <input
+        ref={imageRef}
+        type="file"
+        accept="image/*"
+        hidden
+        onChange={async (e) => {
+          const f = e.target.files[0];
+          e.target.value = "";
+          if (!f) return;
+          try {
+            setStamp(await imageBytes(f));
+            setMode("image");
+          } catch {
+            setStatus(`Could not read ${f.name} as a picture`);
+          }
+        }}
+      />
+      {signing && (
+        <Signature
+          onClose={() => setSigning(false)}
+          onDone={(sig) => {
+            setSigning(false);
+            setStamp(sig);
+            setMode("sign");
+          }}
         />
-        <input
-          placeholder="Replace with"
-          value={replace}
-          onChange={(e) => setReplace(e.target.value)}
-        />
-        <label className="chk">
-          <input
-            type="checkbox"
-            checked={matchCase}
-            onChange={(e) => setMatchCase(e.target.checked)}
-          />
-          Match case
-        </label>
-        <button onClick={replaceAll} disabled={!find || !pages.length}>
-          Replace all ({total})
-        </button>
+      )}
 
-        <button onClick={redactMatches} disabled={!find || !pages.length}>
-          Redact matches
-        </button>
-        {"showDirectoryPicker" in window && (
-          <>
-            <button onClick={() => folderRun("replace")} disabled={!find} title="Replace in every PDF in a folder; changed copies go to its edited subfolder">
-              Replace in folder…
-            </button>
-            <button onClick={() => folderRun("redact")} disabled={!find} title="Redact every match in every PDF in a folder; redacted copies go to its redacted subfolder">
-              Redact in folder…
-            </button>
-          </>
-        )}
-        {batch && (
-          <ul className="hits batch">
-            {batch.results.map((r) => (
-              <li key={r.name} className={r.error || r.failed || r.scanned || r.unplaced ? "bad" : ""}>
-                <b>{r.name}</b> {folderLine(batch.kind, r)}
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {find && (
-          <ul className="hits">
-            {matches.map(({ it, n }) => (
-              <li key={it.id}>
-                <button
-                  onClick={() => jump(it.id)}
-                >
-                  <b>p{it.page}</b> {textOf(it).slice(0, 60)}
-                  {n > 1 && <i> ×{n}</i>}
-                </button>
-              </li>
-            ))}
-            {!matches.length && <li className="none">No matches</li>}
-          </ul>
-        )}
-
-        {approx.length > 0 && (
-          <>
-            <p className="approx-title">Font approximate ({approx.length})</p>
-            <ul className="hits">
-              {approx.map((it) => (
-                <li key={it.id}>
-                  <button onClick={() => jump(it.id)} title={`Closest bundled font: ${it.ocr.family}`}>
-                    <b>p{it.page}</b> {it.str.slice(0, 60)}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-
-        <div className="foot">
-          <button onClick={save} disabled={!changed.length && !pastes.length && !redactions.length && !redactTerms.length}>
-            Download ({changed.length} edited
-            {pastes.length > 0 && `, ${pastes.length} pasted`}
-            {redactions.length > 0 && `, ${redactions.length} redacted`})
-          </button>
-          <button onClick={() => setEdits({})} disabled={!changed.length}>
-            Revert all
-          </button>
-          <p>{status}</p>
-          <p className="hint">
-            Click any text on the page to edit it in place. Drag a pasted
-            region to move it; select it and press Delete to remove it.
-            Redact area: drag over what must go — it is removed from the
-            file, not just covered. Select a box and press Delete to undo it.
-          </p>
+      <header className="top">
+        <div className="brand">
+          <svg className="mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <rect width="24" height="24" rx="6" fill="currentColor" />
+            <path d="M8 6h5.5L17 9.5V18H8z" fill="#fff" />
+            <path d="M10 12.5h5M10 15h3.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+          <span className="name">PDF Editor Free</span>
         </div>
-      </aside>
+        {pages.length > 0 && (
+          <div className="doc">
+            <b title={name.current}>{name.current}</b>
+            <span>{order.length} page{order.length > 1 ? "s" : ""}</span>
+          </div>
+        )}
+        <div className="actions">
+          {pages.length > 0 && (
+            <>
+              <button className="ghost icon-only" onClick={undo} disabled={!hist.past.length} title={`Undo (${key("Z")})`} aria-label="Undo">
+                <Icon name="undo" />
+              </button>
+              <button className="ghost icon-only" onClick={redo} disabled={!hist.future.length} title={`Redo (${key(mac ? "⇧Z" : "Y")})`} aria-label="Redo">
+                <Icon name="redo" />
+              </button>
+            </>
+          )}
+          <button className="ghost" onClick={() => fileRef.current.click()} title={`Open (${key("O")})`} aria-label="Open">
+            <Icon name="open" /> <span className="label">Open</span>
+          </button>
+          {pages.length > 0 && (
+            <>
+              <button className="ghost revert" onClick={() => setEdits({})} disabled={!changed.length}>
+                Revert all
+              </button>
+              <button className="ghost icon-only sheet-toggle" onClick={() => setSheet((v) => !v)} aria-label="Find, replace and download options" aria-expanded={sheet}>
+                <Icon name="search" />
+              </button>
+              <button className="primary" onClick={save} disabled={!canSave} title={`Download (${key("S")})`} aria-label="Download">
+                <Icon name="download" /> <span className="label">Download</span>
+                {changes > 0 && <span className="badge">{changes}</span>}
+              </button>
+            </>
+          )}
+        </div>
+      </header>
 
-      <main>
-        {pages.map((p) => (
-          <PdfPage
-            key={p.num}
-            p={p}
-            edits={edits}
-            failed={failed}
-            placed={placed}
-            stale={stale}
-            onEdit={onEdit}
-            find={find}
-            matchCase={matchCase}
-            mode={mode}
-            pastes={pastes.filter((q) => q.pageIndex === p.num - 1)}
-            redactions={redactions.filter((b) => b.pageIndex === p.num - 1)}
-            onUnredact={(id) => changeRedactions((prev) => prev.filter((b) => b.id !== id))}
-            hidden={covered}
-            onArea={(rect) => onArea(p.num - 1, rect)}
-            onPlace={(x, y, id) => place(p.num - 1, x, y, id)}
-            onRemove={(id) =>
-              changePastes((prev) => prev.filter((q) => q.id !== id))
-            }
-          />
-        ))}
-        {!pages.length && <p className="empty">Open a PDF to start.</p>}
-      </main>
+      {pages.length > 0 && (
+        <div className="tools">
+          <div className="seg" role="toolbar" aria-label="Tools">
+            {TOOLS.map((t) => (
+              <button
+                key={t.label}
+                className={mode === t.id ? "on" : ""}
+                aria-pressed={mode === t.id}
+                aria-label={t.label}
+                title={t.label}
+                disabled={t.off}
+                onClick={() => {
+                  setSelected(null);
+                  if (t.pick) t.pick(); // picks the picture first; the mode starts once there is one
+                  else setMode(t.id);
+                }}
+              >
+                <Icon name={t.icon} /> <span className="label">{t.label}</span>
+              </button>
+            ))}
+          </div>
+          <p className={`hint${mode === "redact" ? " danger" : ""}`}>
+            {tool.hint}
+            {mode && <kbd>Esc</kbd>}
+          </p>
+          <div className="zoom" aria-label="Zoom">
+            <button onClick={() => zoomBy(-1)} disabled={zoom <= ZOOMS[0]} aria-label="Zoom out">
+              <Icon name="minus" />
+            </button>
+            <span>{Math.round(zoom * 100)}%</span>
+            <button onClick={() => zoomBy(1)} disabled={zoom >= ZOOMS.at(-1)} aria-label="Zoom in">
+              <Icon name="plus" />
+            </button>
+            <button className="fit" onClick={fitWidth}>Fit width</button>
+          </div>
+        </div>
+      )}
+
+      <div className="body">
+        {pages.length > 0 && (
+          <nav className="thumbs" aria-label="Pages">
+            {order.map((o, k) => (
+              <Thumb
+                key={o.i}
+                page={pages[o.i].page}
+                num={k + 1}
+                rot={o.rot}
+                active={k + 1 === current}
+                onClick={() => goTo(k + 1)}
+                first={k === 0}
+                last={k === order.length - 1}
+                only={order.length === 1}
+                onMove={(d) => movePage(k, k + d)}
+                onTurn={() => setOrder((prev) => prev.map((x, j) => (j === k ? { ...x, rot: (x.rot + 90) % 360 } : x)))}
+                onDelete={() => setOrder((prev) => (prev.length > 1 ? prev.filter((_, j) => j !== k) : prev))}
+                onDropPage={(from) => movePage(from, k)}
+              />
+            ))}
+            <button className="add-pages" onClick={() => mergeRef.current.click()}>
+              <Icon name="plus" /> Add pages
+            </button>
+          </nav>
+        )}
+
+        <main ref={mainRef} onScroll={onScroll}>
+          {order.map((o, k) => {
+            const p = pages[o.i];
+            const own = (x) => x.pageIndex === o.i;
+            return (
+            <PdfPage
+              key={o.i}
+              p={p}
+              at={k + 1}
+              rot={o.rot}
+              scale={SCALE * zoom}
+              edits={edits}
+              failed={failed}
+              placed={placed}
+              stale={stale}
+              onEdit={onEdit}
+              find={find}
+              matchCase={matchCase}
+              mode={mode}
+              pastes={pastes.filter(own)}
+              redactions={redactions.filter(own)}
+              onUnredact={(id) => changeRedactions((prev) => prev.filter((b) => b.id !== id))}
+              hidden={covered}
+              onArea={(rect) => onArea(o.i, rect)}
+              onPoint={(x, y) => onPoint(o.i, x, y)}
+              onPlace={(x, y, id) => place(o.i, x, y, id)}
+              onRemove={(id) => changePastes((prev) => prev.filter((q) => q.id !== id))}
+              adds={adds.filter(own)}
+              draft={draft && own(draft) ? draft : null}
+              onDraft={onDraft}
+              selected={selected}
+              onSelect={setSelected}
+              onMoveAdd={moveAdd}
+              onResizeAdd={resizeAdd}
+              onChangeAdd={patchAdd}
+              onRemoveAdd={(id) => {
+                removeAdd(id);
+                setSelected(null);
+              }}
+              values={fields}
+              onField={(name, v) => setFields((prev) => (prev[name] === v ? prev : { ...prev, [name]: v }))}
+            />
+            );
+          })}
+          {!pages.length && (
+            <div className={`drop${dragging ? " over" : ""}`}>
+              <Icon name="file" />
+              <h2>Open a PDF to start editing</h2>
+              <p>Drop a file anywhere in this window, or choose one from your computer.</p>
+              <button className="primary" onClick={() => fileRef.current.click()}>
+                Choose PDF <kbd>{key("O")}</kbd>
+              </button>
+              <ul>
+                <li><Icon name="text" /> Change text right on the page, scanned pages included</li>
+                <li><Icon name="redact" /> Redact text so it is removed from the file, not just covered</li>
+                <li><Icon name="folder" /> Find and replace across a whole folder of PDFs</li>
+              </ul>
+              {status && <p className="note">{status}</p>}
+            </div>
+          )}
+        </main>
+
+        {pages.length > 0 && (
+          <aside className={`panel${sheet ? " open" : ""}`}>
+            <section>
+              <h3>
+                Find and replace
+                <button className="ghost icon-only sheet-close" onClick={() => setSheet(false)} aria-label="Close">
+                  <Icon name="close" />
+                </button>
+              </h3>
+              <div className="field search">
+                <Icon name="search" />
+                <input
+                  ref={findRef}
+                  placeholder="Find"
+                  value={find}
+                  onChange={(e) => setFind(e.target.value)}
+                  aria-label="Find"
+                />
+                {find && <span className="count">{total}</span>}
+              </div>
+              <div className="field">
+                <input
+                  placeholder="Replace with"
+                  value={replace}
+                  onChange={(e) => setReplace(e.target.value)}
+                  aria-label="Replace with"
+                />
+              </div>
+              <label className="chk">
+                <input type="checkbox" checked={matchCase} onChange={(e) => setMatchCase(e.target.checked)} />
+                Match case
+              </label>
+              <div className="row">
+                <button className="primary" onClick={replaceAll} disabled={!find || !total}>
+                  Replace all
+                </button>
+                <button onClick={redactMatches} disabled={!find || !total}>
+                  Redact matches
+                </button>
+              </div>
+              {find && (
+                <ul className="hits">
+                  {matches.map(({ it, n }) => (
+                    <li key={it.id}>
+                      <button onClick={() => jump(it.id)}>
+                        <b>{it.page}</b>
+                        <span>{textOf(it)}</span>
+                        {n > 1 && <i>×{n}</i>}
+                      </button>
+                    </li>
+                  ))}
+                  {!matches.length && <li className="none">No matches on these pages.</li>}
+                </ul>
+              )}
+            </section>
+
+            <section>
+              <h3>Download options</h3>
+              <div className="field">
+                <Icon name="lock" />
+                <input
+                  type="password"
+                  placeholder="Password (optional)"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  aria-label="Password for the downloaded file"
+                  autoComplete="new-password"
+                />
+              </div>
+              <p className="sub">
+                {password ? "The downloaded file will need this password to open." : "Leave empty to download without a password."}
+              </p>
+            </section>
+
+            {"showDirectoryPicker" in window && (
+              <section>
+                <h3>Whole folder</h3>
+                <p className="sub">
+                  Run Find and replace, or redaction, on every PDF in a folder. Changed copies go to a
+                  subfolder; the originals stay as they are.
+                </p>
+                <div className="row">
+                  <button onClick={() => folderRun("replace")} disabled={!find}>
+                    <Icon name="folder" /> Replace…
+                  </button>
+                  <button onClick={() => folderRun("redact")} disabled={!find}>
+                    <Icon name="folder" /> Redact…
+                  </button>
+                </div>
+                {batch && (
+                  <ul className="hits batch">
+                    {batch.results.map((r) => (
+                      <li key={r.name} className={r.error || r.failed || r.scanned || r.unplaced ? "bad" : ""}>
+                        <b>{r.name}</b> {folderLine(batch.kind, r)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
+
+            {approx.length > 0 && (
+              <section>
+                <h3>Fonts to check</h3>
+                <p className="sub">These scanned lines are written in the closest bundled font. Check them after editing.</p>
+                <ul className="hits">
+                  {approx.map((it) => (
+                    <li key={it.id}>
+                      <button onClick={() => jump(it.id)} title={`Closest bundled font: ${it.ocr.family}`}>
+                        <b>{it.page}</b>
+                        <span>{it.str}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+          </aside>
+        )}
+      </div>
+
+      {pages.length > 0 && (
+        <footer className="status">
+          <span className="msg" role="status">{status}</span>
+          <span className="where">Page {current} of {order.length}</span>
+          <span>{changes ? `${changes} change${changes > 1 ? "s" : ""} not downloaded` : "No changes"}</span>
+        </footer>
+      )}
+      {dragging && pages.length > 0 && <div className="dropping">Drop to open this PDF</div>}
     </div>
+  );
+}
+
+// 16px line icons.
+const PATHS = {
+  open: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  download: "M12 4v11M7 10l5 5 5-5M5 20h14",
+  text: "M5 6V4h14v2M12 4v16M9 20h6",
+  copy: "M8 8h11v11H8zM5 16V5h11",
+  paste: "M9 4h6v3H9zM7 5H5v15h14V5h-2",
+  redact: "M4 5h16v14H4zM7 10.5h10v3H7z",
+  minus: "M5 12h14",
+  plus: "M12 5v14M5 12h14",
+  search: "M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14zM21 21l-5-5",
+  file: "M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM14 2v6h6M12 18v-6M9 15l3-3 3 3",
+  undo: "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3",
+  redo: "M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3",
+  addtext: "M4 7V5h11v2M9.5 5v14M7 19h5M17 13v6M14 16h6",
+  image: "M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15.5 9.5h.01",
+  sign: "M3 17c3-1 4-9 7-9 2 0-1 8 1 8s2-4 4-4 1 3 3 3 2-1 3-1M3 21h18",
+  highlight: "M15 4l5 5-8 8H7v-5zM4 21h16",
+  comment: "M4 5h16v11H9l-5 4z",
+  lock: "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3",
+  close: "M6 6l12 12M18 6L6 18",
+};
+function Icon({ name }) {
+  return (
+    <svg className="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={PATHS[name]} />
+    </svg>
   );
 }
