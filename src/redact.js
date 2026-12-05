@@ -110,9 +110,10 @@ function metricsOf(dict) {
 
 // Returns { bytes (null if unchanged), failed: Set(box id) }. Form XObjects and
 // images it draws are queued on `todo` with the boxes in their own space.
-// onGlyph(char, box), if given, sees every glyph it can place, in user space
-// of the stream (ctm0 maps that to the page).
-function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph } = {}) {
+// onGlyph(char, box, style), if given, sees every glyph it can place, in user
+// space of the stream (ctm0 maps that to the page). style describes the text
+// run it is in; drop(style) -> true cuts that whole run, and queues every form.
+function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, drop } = {}) {
   const toks = tokenize(bytes);
   const cuts = []; // { start, end, src }
   const failed = new Set();
@@ -150,6 +151,8 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph } =
   const show = (tok, kind, elems, start, lead) => {
     const m = metrics(gs.font);
     const step = m?.twoByte ? 2 : 1;
+    const style = (onGlyph || drop) && styleOf(fontDict(resources, gs.font), gs.size, mul(tm, gs.ctm));
+    const all = !!(drop && m && style && drop(style));
     const out = []; // strings (byte arrays) and numbers, the new TJ array
     let changed = false;
     const push = (x) => {
@@ -188,8 +191,8 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph } =
         const adv = ((w / 1000) * gs.size + gs.tc + space) * gs.th;
         // a zero-width glyph (an accent) still draws ink around its origin
         const reach = Math.abs(ink) < 0.05 * gs.size ? 0.3 * gs.size * gs.th : ink;
-        if (onGlyph && !lost && gs.size) onGlyph(m.char(code) ?? "\uFFFD", glyphBox(ink));
-        if (!lost && gs.size && hitsOf(glyphBox(reach)).length) {
+        if (onGlyph && !lost && gs.size) onGlyph(m.char(code) ?? "\uFFFD", glyphBox(ink), style);
+        if (all || (!lost && gs.size && hitsOf(glyphBox(reach)).length)) {
           if (run.length) push(Uint8Array.from(run));
           run = [];
           push((-adv / gs.th / gs.size) * 1000); // same advance, no glyph
@@ -310,7 +313,7 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph } =
           const [x0, y0, x1, y1] = bb ? bb.asArray().map((v) => v.asNumber?.() ?? 0) : [-1e5, -1e5, 1e5, 1e5];
           area = mapRect(ctm, x0, y0, x1, y1);
         } else if (sub !== "/Image") break;
-        const hits = hitsOf(area);
+        const hits = drop && sub === "/Form" ? [{ id: "drop", left: 0, bottom: 0, right: 0, top: 0 }] : hitsOf(area);
         const back = inv(ctm);
         if (!hits.length || !back) break;
         // the boxes in the XObject's own space
@@ -350,6 +353,20 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph } =
   }
   return { bytes: out, failed };
 }
+
+// What a text run looks like on the page: its font, size and angle there.
+function styleOf(dict, size, m) {
+  const scale = Math.hypot(m[0], m[1]);
+  return {
+    font: dict?.get(PDFName.of("BaseFont"))?.toString() ?? "",
+    size: Math.abs(size) * scale,
+    angle: (Math.atan2(m[1], m[0]) * 180) / Math.PI,
+  };
+}
+const sameStyle = (a, b) =>
+  a.font === b.font &&
+  Math.abs(a.size - b.size) <= Math.max(a.size, b.size) * 0.03 &&
+  Math.abs(((a.angle - b.angle + 540) % 360) - 180) < 1;
 
 /* ---------- images ---------- */
 
@@ -510,6 +527,16 @@ async function rasterImage(ctx, xo, W, H, px, keep, getDocument) {
   }
 }
 
+// A form XObject with new content, its other entries kept.
+function rewriteForm(ctx, ref, xo, bytes) {
+  const keep = {};
+  for (const [k, v] of xo.dict.entries()) {
+    const key = k.toString().slice(1);
+    if (!["Length", "Filter", "DecodeParms"].includes(key)) keep[key] = v;
+  }
+  ctx.assign(ref, ctx.flateStream(bytes, keep));
+}
+
 /* ---------- public API ---------- */
 
 /**
@@ -603,14 +630,7 @@ export async function redact(doc, boxes, { jpeg, getDocument, cover = true } = {
           const src = decodePDFRawStream(q.xo).decode();
           const f = walk(src, q.res, q.boxes, todo, fontCache);
           f.failed.forEach((id) => failed.add(id));
-          if (f.bytes) {
-            const keep = {};
-            for (const [k, v] of q.xo.dict.entries()) {
-              const key = k.toString().slice(1);
-              if (!["Length", "Filter", "DecodeParms"].includes(key)) keep[key] = v;
-            }
-            ctx.assign(q.ref, ctx.flateStream(f.bytes, keep));
-          }
+          if (f.bytes) rewriteForm(ctx, q.ref, q.xo, f.bytes);
         } catch {
           q.boxes.forEach((b) => failed.add(b.id)); // a broken stream fails its box
         }
@@ -663,6 +683,67 @@ export async function redact(doc, boxes, { jpeg, getDocument, cover = true } = {
   return { failed: [...failed] };
 }
 
+/* ---------- watermarks ---------- */
+
+// Runs every content stream of a page (and the forms it draws, once each)
+// through walk with `opts`; gives back the new bytes per stream owner.
+function eachStream(page, fontCache, opts, boxes = []) {
+  const ctx = page.node.context;
+  const forms = [];
+  const todo = { add: (ref, xo, sub, local, res, ctm) => sub === "/Form" && forms.push({ ref, xo, res, ctm }) };
+  const contents = page.node.Contents();
+  const list = contents instanceof PDFArray ? contents.asArray() : [page.node.get(PDFName.of("Contents"))];
+  const parts = [];
+  for (const ref of list) {
+    const st = ctx.lookup(ref);
+    if (st instanceof PDFRawStream) parts.push(...decodePDFRawStream(st).decode(), 0x0a);
+  }
+  const out = [{ page, ...walk(Uint8Array.from(parts), page.node.Resources(), boxes, todo, fontCache, opts) }];
+  const seen = new Set();
+  while (forms.length) {
+    const f = forms.shift();
+    if (seen.has(f.xo)) continue;
+    seen.add(f.xo);
+    out.push({ form: f, ...walk(decodePDFRawStream(f.xo).decode(), f.res, boxes, todo, fontCache, { ...opts, ctm0: f.ctm }) });
+  }
+  return out;
+}
+
+/**
+ * Removes a watermark: the text run under point {x, y} (PDF user space) on
+ * page `pageIndex`, and every run drawn in the same font, size and angle on
+ * every page. The glyphs are cut from the file, like a redaction.
+ * Changes `doc` in place; returns the number of runs removed (0 if there is
+ * no text at the point).
+ * ponytail: text-drawn watermarks only; one baked into an image or drawn as
+ * vector outlines stays.
+ */
+export function removeWatermark(doc, pageIndex, x, y) {
+  const ctx = doc.context;
+  const fontCache = new Map();
+  const page = doc.getPages()[pageIndex];
+  if (!page) return 0;
+  let pick = null;
+  let best = Infinity;
+  eachStream(page, fontCache, {
+    onGlyph(c, b, style) {
+      if (/\s/.test(c) || x < b.left || x > b.right || y < b.bottom || y > b.top) return;
+      const d = (b.right - b.left) * (b.top - b.bottom); // the smallest glyph box wins
+      if (d < best) [best, pick] = [d, style];
+    },
+  });
+  if (!pick) return 0;
+  let removed = 0;
+  const drop = (style) => sameStyle(style, pick) && ++removed > 0;
+  for (const p of doc.getPages())
+    for (const r of eachStream(p, fontCache, { drop })) {
+      if (!r.bytes) continue;
+      if (r.page) r.page.node.set(PDFName.of("Contents"), ctx.register(ctx.flateStream(r.bytes)));
+      else rewriteForm(ctx, r.form.ref, r.form.xo, r.bytes);
+    }
+  return removed;
+}
+
 /* ---------- finding text to redact ---------- */
 
 const foldChar = (c, matchCase) => {
@@ -701,28 +782,8 @@ export function findText(doc, find, matchCase) {
       }
       glyphs.push({ c, box });
     };
-    const forms = [];
-    const todo = { add: (ref, xo, sub, local, res, ctm) => sub === "/Form" && forms.push({ xo, res, ctm }) };
-    let unsure = false;
-    const run = (bytes, res, ctm0) => {
-      const r = walk(bytes, res, everywhere, todo, fontCache, { ctm0, onGlyph });
-      if (r.failed.size) unsure = true;
-    };
-    const contents = page.node.Contents();
-    const list = contents instanceof PDFArray ? contents.asArray() : [page.node.get(PDFName.of("Contents"))];
-    const parts = [];
-    for (const ref of list) {
-      const st = page.node.context.lookup(ref);
-      if (st instanceof PDFRawStream) parts.push(...decodePDFRawStream(st).decode(), 0x0a);
-    }
-    run(Uint8Array.from(parts), page.node.Resources(), ID);
-    const seen = new Set();
-    while (forms.length) {
-      const f = forms.shift();
-      if (seen.has(f.xo)) continue; // ponytail: a form drawn twice is searched at its first place only
-      seen.add(f.xo);
-      run(decodePDFRawStream(f.xo).decode(), f.res, f.ctm);
-    }
+    // ponytail: a form drawn twice is searched at its first place only
+    let unsure = eachStream(page, fontCache, { onGlyph }, everywhere).some((r) => r.failed.size);
 
     // text of the page, and which glyph each character came from (a ligature
     // glyph gives several characters)

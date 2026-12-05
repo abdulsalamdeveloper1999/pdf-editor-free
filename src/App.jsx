@@ -10,7 +10,7 @@ import { encryptPdf } from "./encrypt";
 import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
-import { findText, redact, scrubStrings } from "./redact";
+import { findText, redact, removeWatermark, scrubStrings } from "./redact";
 import { blackenJpeg } from "./jpeg";
 import { savePdf } from "./pdf";
 import { countMatches, replaceMatches } from "./text";
@@ -26,7 +26,7 @@ const REPO = "https://github.com/abdulsalamdeveloper1999/pdf-editor-free";
 const PHONE = "(max-width: 700px), (max-height: 500px) and (pointer: coarse)"; // keep in sync with index.css
 
 // Everything the user has changed, as one value: each change is one undo step.
-const EMPTY = { edits: {}, pastes: [], redactions: [], redactTerms: [], adds: [], fields: {}, order: [] };
+const EMPTY = { edits: {}, pastes: [], redactions: [], redactTerms: [], adds: [], fields: {}, order: [], watermarks: [] };
 
 // A page's fillable form fields, as pdf.js reads them.
 async function readFields(page) {
@@ -91,7 +91,7 @@ function folderLine(kind, r) {
 export default function App() {
   const [pages, setPages] = useState([]);
   const [hist, setHist] = useState({ past: [], now: EMPTY, future: [] });
-  const { edits, pastes, redactions, redactTerms, adds, fields, order } = hist.now;
+  const { edits, pastes, redactions, redactTerms, adds, fields, order, watermarks } = hist.now;
   const [find, setFind] = useState("");
   const [replace, setReplace] = useState("");
   const [matchCase, setMatchCase] = useState(false);
@@ -290,6 +290,9 @@ export default function App() {
   const changed = allItems.filter((it) => textOf(it) !== it.str);
   const editList = () =>
     changed.map((it) => editFor(it, pages[it.page - 1], textOf(it)));
+  // the document as it stands now: built if anything changed its content
+  const edited = changed.length || pastes.length || redactions.length || adds.length || watermarks.length;
+  const currentBytes = async () => (edited ? (await buildEdited()).bytes : original.current.slice());
 
   // The one place an edited document is built. Preview and export MUST go
   // through this: a preview that used different inputs from the export is
@@ -299,8 +302,9 @@ export default function App() {
     const added = await applyAdditions(await applyPastes(r.bytes, pastes), adds, fields, fontBytes);
     let bytes = added.bytes;
     let cut = [];
-    if (redactions.length || redactTerms.length) {
+    if (redactions.length || redactTerms.length || watermarks.length) {
       const doc = await PDFDocument.load(bytes);
+      for (const w of watermarks) removeWatermark(doc, w.pageIndex, w.x, w.y);
       cut = (await redact(doc, redactions, { jpeg: blackenJpeg, getDocument })).failed;
       // a searched-for term also goes from bookmarks, metadata and the like
       for (const t of redactTerms) scrubStrings(doc, t.find, t.matchCase);
@@ -355,6 +359,7 @@ export default function App() {
     const rot = (pages[pageIndex].page.rotate + rotOf(pageIndex)) % 360; // so it reads upright here
     const [cx, cy] = vp.convertToPdfPoint(vx, vy);
     setMode(null);
+    if (mode === "watermark") return pickWatermark(pageIndex, cx, cy);
     if (mode === "addtext") {
       const [x, y] = vp.convertToPdfPoint(vx, vy + ADD_SIZE * vp.scale); // click = top-left
       setDraft({ kind: "text", pageIndex, x, y, size: ADD_SIZE, color: ADD_COLOR, rot });
@@ -369,6 +374,18 @@ export default function App() {
         { id, kind: "image", pageIndex, x: cx - (c[0][0] + c[2][0]) / 2, y: cy - (c[0][1] + c[2][1]) / 2, w, h, rot, bytes: stamp.bytes },
       ]);
       setSelected(id);
+    }
+  }
+  // A click on watermark text: it and every run styled like it go, on every
+  // page. Tried on the current document first, so a miss says so.
+  async function pickWatermark(pageIndex, x, y) {
+    try {
+      const n = removeWatermark(await PDFDocument.load(await currentBytes()), pageIndex, x, y);
+      if (!n) return setStatus("No watermark text there — click right on one of its letters");
+      change((d) => ({ ...d, watermarks: [...d.watermarks, { pageIndex, x, y }] }));
+      setStatus(`Watermark removed in ${n} place${n === 1 ? "" : "s"} — press Undo to bring it back`);
+    } catch (err) {
+      setStatus(`Could not remove the watermark — ${err.message}`);
     }
   }
   // The new text or comment is done: it becomes a change if anything was typed.
@@ -402,10 +419,7 @@ export default function App() {
     }
     setMode(null);
     // Copy from what the page shows now (edits, pastes and redactions included).
-    const bytes =
-      changed.length || pastes.length || redactions.length || adds.length
-        ? (await buildEdited()).bytes
-        : original.current.slice();
+    const bytes = await currentBytes();
     setClip({ bytes, pageIndex, box });
     setStatus("Region copied — press Paste, then click where it goes");
   }
@@ -440,6 +454,7 @@ export default function App() {
         ...pastes.map((q) => q.pageIndex),
         ...redactions.map((b) => b.pageIndex),
         ...adds.map((a) => a.pageIndex),
+        ...(watermarks.length ? pages.map((_, i) => i) : []), // a watermark goes from every page
       ]);
       const fresh = [];
       if (!dirty.size) built.current = null; // nothing edited: no old build to reuse
@@ -541,10 +556,7 @@ export default function App() {
   async function redactMatches() {
     try {
       setStatus("Finding matches to redact…");
-      const bytes =
-        changed.length || pastes.length || redactions.length || adds.length
-          ? (await buildEdited()).bytes
-          : original.current.slice();
+      const bytes = await currentBytes();
       const { boxes, matches: placed, unplaced } = findText(await PDFDocument.load(bytes), find, matchCase);
       // what the text layer shows: more than we placed means some would stay
       const seen = matches.filter((m) => !m.it.ocr).reduce((a, m) => a + m.n, 0);
@@ -603,6 +615,7 @@ export default function App() {
           (adds.length ? `, ${adds.length} added` : "") +
           (badAdds ? ` (${badAdds} added text${badAdds === 1 ? "" : "s"} in red can't be written in the bundled font)` : "") +
           (redactions.length ? `, ${redactions.length} redacted` : "") +
+          (watermarks.length ? ", watermark removed" : "") +
           (password ? ", password protected" : ""),
       );
     } catch (err) {
@@ -613,7 +626,7 @@ export default function App() {
 
   const fieldCount = Object.keys(fields).length;
   const pagesChanged = order.length !== baseCount.current || order.some((o, k) => o.i !== k || o.rot);
-  const changes = changed.length + pastes.length + redactions.length + adds.length + fieldCount + (pagesChanged ? 1 : 0);
+  const changes = changed.length + pastes.length + redactions.length + adds.length + watermarks.length + fieldCount + (pagesChanged ? 1 : 0);
   const canSave = changes || redactTerms.length || password;
 
   const zoomBy = (dir) =>
@@ -697,6 +710,7 @@ export default function App() {
     { id: "comment", label: "Comment", icon: "comment", hint: "Click where the note goes, then type it." },
     { id: "copy", label: "Copy area", icon: "copy", hint: "Drag a box around the part of the page to copy." },
     { id: "paste", label: "Paste", icon: "paste", off: !clip, hint: "Click where the copied area goes. Drag it to move it; select it and press Delete to remove it." },
+    { id: "watermark", label: "Watermark", icon: "watermark", hint: "Click a letter of the watermark. Every copy of it, on every page, is removed from the file." },
     { id: "redact", label: "Redact", icon: "redact", hint: "Drag over anything that must go. It is removed from the file, not just covered. Select a box and press Delete to undo it." },
   ];
   const tool = TOOLS.find((t) => t.id === mode) ?? TOOLS[0];
@@ -1077,6 +1091,7 @@ const PATHS = {
   copy: "M8 8h11v11H8zM5 16V5h11",
   paste: "M9 4h6v3H9zM7 5H5v15h14V5h-2",
   redact: "M4 5h16v14H4zM7 10.5h10v3H7z",
+  watermark: "M12 3c3 4 6 7.5 6 11a6 6 0 0 1-12 0c0-3.5 3-7 6-11zM5 5l14 14",
   minus: "M5 12h14",
   plus: "M12 5v14M5 12h14",
   search: "M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14zM21 21l-5-5",

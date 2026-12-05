@@ -9,7 +9,7 @@ By using PDF Editor Free, you agree to these terms.
 
 PDF Editor Free is free to use for personal and commercial work. You are responsible for the files you open and edit, and for having the right to change them.
 
-Do not use the app to forge, alter or falsify documents in order to deceive anyone, or for anything unlawful.
+Do not use the app to forge, alter or falsify documents in order to deceive anyone, or for anything unlawful. Remove watermarks only from documents you own or have permission to change.
 
 ## Your files
 
