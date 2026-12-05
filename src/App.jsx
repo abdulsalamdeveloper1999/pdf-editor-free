@@ -13,7 +13,7 @@ import { encryptPdf } from "./encrypt";
 import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
-import { findText, redact, removeWatermark, scrubStrings } from "./redact";
+import { findText, findWatermark, redact, removeWatermark, scrubStrings, wipedBy } from "./redact";
 import { blackenJpeg } from "./jpeg";
 import { savePdf } from "./pdf";
 import { countMatches, replaceMatches } from "./text";
@@ -129,6 +129,13 @@ export default function App() {
   useEffect(() => void recheck(), []);
   const [password, setPassword] = useState("");
   const [sheet, setSheet] = useState(false); // phone: the side panel, shown as a bottom sheet
+  const [toast, setToast] = useState(null); // { text, at }: a short note with Undo
+  const [skipMark, setSkipMark] = useState(-1); // docId whose watermark banner was dismissed
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 8000);
+    return () => clearTimeout(t);
+  }, [toast]);
 
   // One undo step per call; a call that changes nothing adds none.
   const change = useCallback(
@@ -264,8 +271,10 @@ export default function App() {
     [change],
   );
 
-  // Text under a redaction box is going away: it can't be edited or found.
+  // Text under a redaction box, or in a removed watermark, is going away: it
+  // can't be edited or found.
   const covered = (it) => {
+    if (!it.ocr && watermarks.some((w) => wipedBy(it, w.cut))) return true;
     const size = Math.hypot(it.transform[2], it.transform[3]);
     const [x, y] = [it.transform[4], it.transform[5]];
     const box = it.ocr ?? { left: x, right: x + it.width, bottom: y - 0.25 * size, top: y + size };
@@ -280,8 +289,10 @@ export default function App() {
     const kept = new Set(order.map((o) => o.i));
     return pages.flatMap((p) => p.items).filter((it) => kept.has(it.page - 1) && !covered(it));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pages, redactions, order]);
+  }, [pages, redactions, watermarks, order]);
   const textOf = (it) => edits[it.id] ?? it.str;
+  // gone once removed (its text leaves allItems), back on Undo
+  const mark = useMemo(() => findWatermark(allItems), [allItems]);
 
   const matches = useMemo(() => {
     if (!find) return [];
@@ -410,10 +421,12 @@ export default function App() {
   // page. Tried on the current document first, so a miss says so.
   async function pickWatermark(pageIndex, x, y) {
     try {
-      const n = removeWatermark(await PDFDocument.load(await currentBytes()), pageIndex, x, y);
+      const cut = [];
+      const n = removeWatermark(await PDFDocument.load(await currentBytes()), pageIndex, x, y, cut);
       if (!n) return setStatus("No watermark text there — click right on one of its letters");
-      change((d) => ({ ...d, watermarks: [...d.watermarks, { pageIndex, x, y }] }));
-      setStatus(`Watermark removed in ${n} place${n === 1 ? "" : "s"} — press Undo to bring it back`);
+      change((d) => ({ ...d, watermarks: [...d.watermarks, { pageIndex, x, y, cut }] }));
+      setStatus("");
+      setToast({ text: `Watermark removed — ${n} cop${n === 1 ? "y" : "ies"} gone from every page`, at: Date.now() });
     } catch (err) {
       setStatus(`Could not remove the watermark — ${err.message}`);
     }
@@ -884,8 +897,8 @@ export default function App() {
             ))}
           </div>
           <p className={`hint${mode === "redact" ? " danger" : ""}`}>
-            {tool.hint}
-            {mode && <kbd>Esc</kbd>}
+            {mode !== "watermark" && tool.hint /* shown in full in the bar below */}
+            {mode && mode !== "watermark" && <kbd>Esc</kbd>}
           </p>
           <div className="zoom" aria-label="Zoom">
             <button onClick={() => zoomBy(-1)} disabled={zoom <= ZOOMS[0]} aria-label="Zoom out">
@@ -899,6 +912,30 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {pages.length > 0 &&
+        (mode === "watermark" ? (
+          <div className="notice">
+            <Icon name="watermark" />
+            <span>{tool.hint}</span>
+            <kbd>Esc</kbd>
+          </div>
+        ) : (
+          mark && skipMark !== docId && (
+            <div className="notice">
+              <Icon name="watermark" />
+              <span>
+                Watermark found: <b>“{mark.text}”</b> on {mark.pages} page{mark.pages === 1 ? "" : "s"}
+              </span>
+              <button className="primary" onClick={() => pickWatermark(mark.pageIndex, mark.x, mark.y)}>
+                Remove it
+              </button>
+              <button className="ghost icon-only" onClick={() => setSkipMark(docId)} aria-label="Dismiss">
+                <Icon name="close" />
+              </button>
+            </div>
+          )
+        ))}
 
       <div className="body">
         {pages.length > 0 && (
@@ -1120,6 +1157,19 @@ export default function App() {
           <span className="where">Page {current} of {order.length}</span>
           <span>{changes ? `${changes} change${changes > 1 ? "s" : ""} not downloaded` : "No changes"}</span>
         </footer>
+      )}
+      {toast && (
+        <div className="toast" role="status" key={toast.at}>
+          {toast.text}
+          <button
+            onClick={() => {
+              undo();
+              setToast(null);
+            }}
+          >
+            Undo
+          </button>
+        </div>
       )}
       {dragging && pages.length > 0 && <div className="dropping">Drop to open this PDF</div>}
     </div>

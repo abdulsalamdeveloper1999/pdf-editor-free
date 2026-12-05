@@ -87,6 +87,17 @@ button.icon-only { width: 32px; padding: 0; }
 /* the one loud thing: redaction destroys content, so its mode looks like it */
 .hint.danger { background: #000; color: #fff; font-weight: 500; }
 @media (prefers-color-scheme: dark) { .hint.danger { background: #f4f4f4; color: #000; } }
+/* a bar under the toolbar: a found watermark, or the watermark tool's hint in full */
+.notice, .toast { background: #0b7a75; color: #fff; } /* brand teal in both themes, so it catches the eye */
+.notice { display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-weight: 500; }
+.notice > span { flex: 1; min-width: 0; }
+.notice button, .toast button { color: inherit; background: none; border-color: transparent; }
+.notice button.primary, .toast button { background: #fff; border-color: #fff; color: #0b7a75; font-weight: 600; }
+.toast {
+  position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%); z-index: 20;
+  display: flex; align-items: center; gap: 14px; padding: 10px 10px 10px 16px; border-radius: 10px;
+  font-weight: 500; box-shadow: 0 8px 28px rgb(0 0 0 / 30%);
+}
 .zoom { display: flex; align-items: center; gap: 2px; }
 .zoom button { width: 30px; padding: 0; border-color: transparent; background: none; }
 .zoom button.fit { width: auto; padding: 0 10px; border-color: var(--line); margin-left: 6px; }

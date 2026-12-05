@@ -363,6 +363,11 @@ function styleOf(dict, size, m) {
     angle: (Math.atan2(m[1], m[0]) * 180) / Math.PI,
   };
 }
+// neither level nor upright: how watermarks are drawn, and body text isn't
+const slanted = (angle) => {
+  const off = ((angle % 90) + 90) % 90;
+  return off >= 1 && off <= 89;
+};
 const sameStyle = (a, b) =>
   a.font === b.font &&
   Math.abs(a.size - b.size) <= Math.max(a.size, b.size) * 0.03 &&
@@ -714,11 +719,13 @@ function eachStream(page, fontCache, opts, boxes = []) {
  * page `pageIndex`, and every run drawn in the same font, size and angle on
  * every page. The glyphs are cut from the file, like a redaction.
  * Changes `doc` in place; returns the number of runs removed (0 if there is
- * no text at the point).
+ * no text at the point). If `cut` is given, the glyph boxes of every removed
+ * run are pushed to it, { pageIndex, left, bottom, right, top, size, angle },
+ * for wipedBy() to tell which extracted text items went with them.
  * ponytail: text-drawn watermarks only; one baked into an image or drawn as
  * vector outlines stays.
  */
-export function removeWatermark(doc, pageIndex, x, y) {
+export function removeWatermark(doc, pageIndex, x, y, cut) {
   const ctx = doc.context;
   const fontCache = new Map();
   const page = doc.getPages()[pageIndex];
@@ -728,11 +735,17 @@ export function removeWatermark(doc, pageIndex, x, y) {
   eachStream(page, fontCache, {
     onGlyph(c, b, style) {
       if (/\s/.test(c) || x < b.left || x > b.right || y < b.bottom || y > b.top) return;
-      const d = (b.right - b.left) * (b.top - b.bottom); // the smallest glyph box wins
+      // a slanted glyph beats level body text it crosses; then the smallest box wins
+      const d = (b.right - b.left) * (b.top - b.bottom) + (slanted(style.angle) ? 0 : 1e9);
       if (d < best) [best, pick] = [d, style];
     },
   });
   if (!pick) return 0;
+  // before any stream changes: a form drawn on several pages is cut only once
+  if (cut)
+    doc.getPages().forEach((p, i) =>
+      eachStream(p, fontCache, { drop: () => false /* walks forms too */, onGlyph: (c, b, s) => sameStyle(s, pick) && cut.push({ pageIndex: i, ...b, size: s.size, angle: s.angle }) }),
+    );
   let removed = 0;
   const drop = (style) => sameStyle(style, pick) && ++removed > 0;
   for (const p of doc.getPages())
@@ -742,6 +755,55 @@ export function removeWatermark(doc, pageIndex, x, y) {
       else rewriteForm(ctx, r.form.ref, r.form.xo, r.bytes);
     }
   return removed;
+}
+
+// Whether a pdf.js text item (transform in page space, 1-based page) was drawn
+// by a run that removeWatermark cut: same size and angle, and its first glyph
+// inside one of the cut glyph boxes.
+export function wipedBy(it, cut) {
+  const t = it.transform;
+  const size = Math.hypot(t[0], t[1]);
+  const angle = (Math.atan2(t[1], t[0]) * 180) / Math.PI;
+  const [c, s] = [t[0] / size, t[1] / size];
+  const [x, y] = [t[4] + 0.2 * size * c - 0.3 * size * s, t[5] + 0.2 * size * s + 0.3 * size * c];
+  return cut.some(
+    (b) =>
+      b.pageIndex === it.page - 1 &&
+      sameStyle({ font: "", size, angle }, { font: "", size: b.size, angle: b.angle }) &&
+      b.left <= x && x <= b.right && b.bottom <= y && y <= b.top,
+  );
+}
+
+// The likeliest watermark among pdf.js text items: text drawn at a slant (not
+// level or upright) in one font, size and angle, 3+ times in the file. Page
+// headers repeat too but are level, so they never count. Returns { text,
+// pages, pageIndex, x, y } with a point on its first letter for
+// removeWatermark, or null.
+// ponytail: level watermarks aren't detected; the click tool still removes them.
+export function findWatermark(items) {
+  const groups = new Map();
+  for (const it of items) {
+    if (it.ocr || !it.str.trim()) continue;
+    const t = it.transform;
+    const angle = (Math.atan2(t[1], t[0]) * 180) / Math.PI;
+    if (!slanted(angle)) continue;
+    const key = `${it.fontName}|${Math.hypot(t[0], t[1]).toFixed(1)}|${angle.toFixed(0)}`;
+    groups.set(key, [...(groups.get(key) ?? []), it]);
+  }
+  const best = [...groups.values()].sort((a, b) => b.length - a.length)[0];
+  const starts = best?.filter((it) => /^\S/.test(it.str));
+  if (!starts || best.length < 3 || !starts.length) return null;
+  const it = starts.reduce((a, b) => (b.str.trim().length > a.str.trim().length ? b : a));
+  const t = it.transform;
+  const size = Math.hypot(t[0], t[1]);
+  const [c, s] = [t[0] / size, t[1] / size];
+  return {
+    text: it.str.trim(),
+    pages: new Set(best.map((i) => i.page)).size,
+    pageIndex: it.page - 1,
+    x: t[4] + 0.15 * size * c - 0.3 * size * s,
+    y: t[5] + 0.15 * size * s + 0.3 * size * c,
+  };
 }
 
 /* ---------- finding text to redact ---------- */

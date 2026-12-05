@@ -457,7 +457,12 @@ export default function PdfPage({
         <div
           className="pick"
           onPointerDown={(e) => {
-            if (!boxModes.includes(mode)) return onPoint(...local(e));
+            if (!boxModes.includes(mode)) {
+              // the tool ends on this press; without this the rest of the
+              // click lands on the text below and starts editing it
+              e.preventDefault();
+              return onPoint(...local(e));
+            }
             e.currentTarget.setPointerCapture(e.pointerId);
             const [x, y] = local(e);
             setSel([x, y, x, y]);
