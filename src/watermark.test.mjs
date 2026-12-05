@@ -78,3 +78,37 @@ test('findWatermark spots slanted repeated text, not a level header on every pag
   // headers alone, however often they repeat, are no watermark
   assert.equal(findWatermark(items.filter((i) => i.str === 'ACME LTD')), null);
 });
+
+test('a watermark inside a form tiled 3 times on a page: found, removed by a click on any copy, every copy leaves the text layer', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const tile = doc.addPage([200, 120]);
+  tile.drawText('SAMPLE', { x: 30, y: 20, size: 28, font, rotate: degrees(40) });
+  const stamp = await doc.embedPage(tile);
+  doc.removePage(0);
+  const page = doc.addPage([400, 400]);
+  page.drawText('Body text', { x: 20, y: 380, size: 12, font });
+  for (const [x, y] of [[0, 0], [200, 0], [0, 200]]) page.drawPage(stamp, { x, y });
+  const bytes = await doc.save();
+  const items = (await (await (await pdfjs.getDocument({ data: new Uint8Array(bytes) }).promise).getPage(1)).getTextContent()).items.map((i) => ({ ...i, page: 1 }));
+  const found = findWatermark(items);
+  assert.equal(found.text, 'SAMPLE');
+  // click the third copy, not the one the walker meets first
+  const third = items.filter((i) => i.str === 'SAMPLE').at(-1);
+  const t = third.transform;
+  const saved = await PDFDocument.load(bytes);
+  const cut = [];
+  assert.ok(removeWatermark(saved, 0, t[4] + t[0] * 0.15 - t[1] * 0.3, t[5] + t[1] * 0.15 + t[0] * 0.3, cut) > 0);
+  assert.deepEqual(items.filter((i) => i.str.trim() && !wipedBy(i, cut)).map((i) => i.str), ['Body text']);
+  assert.deepEqual(await words(await savePdf(saved), 1), ['Body text']);
+});
+
+test('findWatermark ignores chart labels (all different) and a slightly tilted scan text layer', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([400, 400]);
+  ['Jan', 'Feb', 'Mar', 'Apr', 'May'].forEach((m, i) => page.drawText(m, { x: 40 + i * 60, y: 40, size: 9, font, rotate: degrees(45) }));
+  for (let i = 0; i < 4; i++) page.drawText('Invoice total', { x: 40, y: 200 + i * 30, size: 11, font, rotate: degrees(2) });
+  const items = (await (await (await pdfjs.getDocument({ data: new Uint8Array(await doc.save()) }).promise).getPage(1)).getTextContent()).items.map((i) => ({ ...i, page: 1 }));
+  assert.equal(findWatermark(items), null);
+});

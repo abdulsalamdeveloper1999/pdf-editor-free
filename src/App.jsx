@@ -129,13 +129,21 @@ export default function App() {
   useEffect(() => void recheck(), []);
   const [password, setPassword] = useState("");
   const [sheet, setSheet] = useState(false); // phone: the side panel, shown as a bottom sheet
-  const [toast, setToast] = useState(null); // { text, at }: a short note with Undo
+  const [toast, setToast] = useState(null); // { text, at, entry, now }: a short note with Undo for `entry`
   const [skipMark, setSkipMark] = useState(-1); // docId whose watermark banner was dismissed
+  const toastAt = toast?.at; // the timer restarts per toast, not when it notes its state
   useEffect(() => {
-    if (!toast) return;
+    if (!toastAt) return;
     const t = setTimeout(() => setToast(null), 8000);
     return () => clearTimeout(t);
-  }, [toast]);
+  }, [toastAt]);
+  // Its Undo is for the removal only: note the state the removal made, and
+  // drop the toast once anything changes after it (an edit, Undo, a new file).
+  useEffect(
+    () =>
+      setToast((t) => (!t ? t : !t.now ? (hist.now.watermarks.includes(t.entry) ? { ...t, now: hist.now } : t) : t.now === hist.now ? t : null)),
+    [hist.now],
+  );
 
   // One undo step per call; a call that changes nothing adds none.
   const change = useCallback(
@@ -424,9 +432,10 @@ export default function App() {
       const cut = [];
       const n = removeWatermark(await PDFDocument.load(await currentBytes()), pageIndex, x, y, cut);
       if (!n) return setStatus("No watermark text there — click right on one of its letters");
-      change((d) => ({ ...d, watermarks: [...d.watermarks, { pageIndex, x, y, cut }] }));
+      const entry = { pageIndex, x, y, cut };
+      change((d) => ({ ...d, watermarks: [...d.watermarks, entry] }));
       setStatus("");
-      setToast({ text: `Watermark removed — ${n} cop${n === 1 ? "y" : "ies"} gone from every page`, at: Date.now() });
+      setToast({ text: `Watermark removed — ${n} cop${n === 1 ? "y" : "ies"} gone from every page`, at: Date.now(), entry });
     } catch (err) {
       setStatus(`Could not remove the watermark — ${err.message}`);
     }

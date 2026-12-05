@@ -690,12 +690,14 @@ export async function redact(doc, boxes, { jpeg, getDocument, cover = true } = {
 
 /* ---------- watermarks ---------- */
 
-// Runs every content stream of a page (and the forms it draws, once each)
-// through walk with `opts`; gives back the new bytes per stream owner.
+// Runs every content stream of a page (and the forms it draws, once each, or
+// once per placement with opts.every, for where each copy lands) through walk
+// with `opts`; gives back the new bytes per stream owner.
 function eachStream(page, fontCache, opts, boxes = []) {
   const ctx = page.node.context;
   const forms = [];
-  const todo = { add: (ref, xo, sub, local, res, ctm) => sub === "/Form" && forms.push({ ref, xo, res, ctm }) };
+  let up = null; // the form being walked: the parent of forms it draws
+  const todo = { add: (ref, xo, sub, local, res, ctm) => sub === "/Form" && forms.push({ ref, xo, res, ctm, up }) };
   const contents = page.node.Contents();
   const list = contents instanceof PDFArray ? contents.asArray() : [page.node.get(PDFName.of("Contents"))];
   const parts = [];
@@ -707,8 +709,13 @@ function eachStream(page, fontCache, opts, boxes = []) {
   const seen = new Set();
   while (forms.length) {
     const f = forms.shift();
-    if (seen.has(f.xo)) continue;
+    if (opts.every) {
+      let loop = false; // a form that draws itself would never end
+      for (let a = f.up; a && !loop; a = a.up) loop = a.xo === f.xo;
+      if (loop) continue;
+    } else if (seen.has(f.xo)) continue;
     seen.add(f.xo);
+    up = f;
     out.push({ form: f, ...walk(decodePDFRawStream(f.xo).decode(), f.res, boxes, todo, fontCache, { ...opts, ctm0: f.ctm }) });
   }
   return out;
@@ -719,8 +726,8 @@ function eachStream(page, fontCache, opts, boxes = []) {
  * page `pageIndex`, and every run drawn in the same font, size and angle on
  * every page. The glyphs are cut from the file, like a redaction.
  * Changes `doc` in place; returns the number of runs removed (0 if there is
- * no text at the point). If `cut` is given, the glyph boxes of every removed
- * run are pushed to it, { pageIndex, left, bottom, right, top, size, angle },
+ * no text at the point). If `cut` (an array) is given, cut[pageIndex] gets the
+ * glyph boxes of every removed run, { left, bottom, right, top, size, angle },
  * for wipedBy() to tell which extracted text items went with them.
  * ponytail: text-drawn watermarks only; one baked into an image or drawn as
  * vector outlines stays.
@@ -733,6 +740,8 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
   let pick = null;
   let best = Infinity;
   eachStream(page, fontCache, {
+    drop: () => false, // cuts nothing; makes the walk go into forms
+    every: true, // a click on any copy of a tiled form
     onGlyph(c, b, style) {
       if (/\s/.test(c) || x < b.left || x > b.right || y < b.bottom || y > b.top) return;
       // a slanted glyph beats level body text it crosses; then the smallest box wins
@@ -744,7 +753,11 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
   // before any stream changes: a form drawn on several pages is cut only once
   if (cut)
     doc.getPages().forEach((p, i) =>
-      eachStream(p, fontCache, { drop: () => false /* walks forms too */, onGlyph: (c, b, s) => sameStyle(s, pick) && cut.push({ pageIndex: i, ...b, size: s.size, angle: s.angle }) }),
+      eachStream(p, fontCache, {
+        drop: () => false,
+        every: true, // a form tiled several times on a page: every copy's boxes
+        onGlyph: (c, b, s) => sameStyle(s, pick) && (cut[i] ??= []).push({ ...b, size: s.size, angle: s.angle }),
+      }),
     );
   let removed = 0;
   const drop = (style) => sameStyle(style, pick) && ++removed > 0;
@@ -757,53 +770,58 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
   return removed;
 }
 
-// Whether a pdf.js text item (transform in page space, 1-based page) was drawn
-// by a run that removeWatermark cut: same size and angle, and its first glyph
-// inside one of the cut glyph boxes.
-export function wipedBy(it, cut) {
+// A pdf.js text item's size, angle, and a point inside its first letter
+// (along the baseline, then up), all in page space.
+function itemAt(it) {
   const t = it.transform;
   const size = Math.hypot(t[0], t[1]);
-  const angle = (Math.atan2(t[1], t[0]) * 180) / Math.PI;
   const [c, s] = [t[0] / size, t[1] / size];
-  const [x, y] = [t[4] + 0.2 * size * c - 0.3 * size * s, t[5] + 0.2 * size * s + 0.3 * size * c];
-  return cut.some(
+  return {
+    size,
+    angle: (Math.atan2(s, c) * 180) / Math.PI,
+    x: t[4] + 0.15 * size * c - 0.3 * size * s,
+    y: t[5] + 0.15 * size * s + 0.3 * size * c,
+  };
+}
+
+// Whether a pdf.js text item (1-based page) was drawn by a run that
+// removeWatermark cut: same size and angle, its first letter in a cut box.
+// ponytail: font isn't compared (pdf.js names fonts its own way); a run of
+// another font, same size and angle, starting inside a cut letter would hide.
+export function wipedBy(it, cut) {
+  const boxes = cut[it.page - 1];
+  if (!boxes) return false;
+  const { size, angle, x, y } = itemAt(it);
+  return boxes.some(
     (b) =>
-      b.pageIndex === it.page - 1 &&
       sameStyle({ font: "", size, angle }, { font: "", size: b.size, angle: b.angle }) &&
       b.left <= x && x <= b.right && b.bottom <= y && y <= b.top,
   );
 }
 
-// The likeliest watermark among pdf.js text items: text drawn at a slant (not
-// level or upright) in one font, size and angle, 3+ times in the file. Page
-// headers repeat too but are level, so they never count. Returns { text,
+// The likeliest watermark among pdf.js text items: the same words drawn 3+
+// times at a clear slant (15-75 degrees either way) in one font and size.
+// Headers are level; chart labels differ from each other; a scan's tilted
+// text layer leans under 15 degrees: none of them count. Returns { text,
 // pages, pageIndex, x, y } with a point on its first letter for
 // removeWatermark, or null.
 // ponytail: level watermarks aren't detected; the click tool still removes them.
 export function findWatermark(items) {
   const groups = new Map();
   for (const it of items) {
-    if (it.ocr || !it.str.trim()) continue;
-    const t = it.transform;
-    const angle = (Math.atan2(t[1], t[0]) * 180) / Math.PI;
-    if (!slanted(angle)) continue;
-    const key = `${it.fontName}|${Math.hypot(t[0], t[1]).toFixed(1)}|${angle.toFixed(0)}`;
-    groups.set(key, [...(groups.get(key) ?? []), it]);
+    const text = it.str.trim();
+    if (it.ocr || !text || !/^\S/.test(it.str)) continue;
+    const { size, angle } = itemAt(it);
+    const off = ((angle % 90) + 90) % 90;
+    if (off < 15 || off > 75) continue;
+    const key = `${it.fontName}|${size.toFixed(1)}|${angle.toFixed(0)}|${text}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(it);
   }
-  const best = [...groups.values()].sort((a, b) => b.length - a.length)[0];
-  const starts = best?.filter((it) => /^\S/.test(it.str));
-  if (!starts || best.length < 3 || !starts.length) return null;
-  const it = starts.reduce((a, b) => (b.str.trim().length > a.str.trim().length ? b : a));
-  const t = it.transform;
-  const size = Math.hypot(t[0], t[1]);
-  const [c, s] = [t[0] / size, t[1] / size];
-  return {
-    text: it.str.trim(),
-    pages: new Set(best.map((i) => i.page)).size,
-    pageIndex: it.page - 1,
-    x: t[4] + 0.15 * size * c - 0.3 * size * s,
-    y: t[5] + 0.15 * size * s + 0.3 * size * c,
-  };
+  const best = [...groups.values()].reduce((a, b) => (b.length > a.length || (b.length === a.length && b[0].str.length > a[0].str.length) ? b : a), []);
+  if (best.length < 3) return null;
+  const it = best[0];
+  return { text: it.str.trim(), pages: new Set(best.map((i) => i.page)).size, pageIndex: it.page - 1, x: itemAt(it).x, y: itemAt(it).y };
 }
 
 /* ---------- finding text to redact ---------- */
