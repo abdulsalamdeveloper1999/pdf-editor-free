@@ -267,7 +267,7 @@ dialog.sign .seg { align-self: flex-start; }
 
 /* phone: pages fill the screen, thumbnails run along the bottom, the panel
    is a sheet pulled up from the top bar */
-@media (max-width: 700px) {
+@media (max-width: 700px), (max-height: 500px) and (pointer: coarse) { /* phones, upright or turned */
   .app { height: 100dvh; }
   .top { gap: 8px; height: 52px; padding: 0 8px; }
   .brand .name, .doc span, .actions .label, .revert { display: none; }
@@ -310,6 +310,15 @@ dialog.sign .seg { align-self: flex-start; }
   .drop kbd { display: none; }
   .drop > p { max-width: 30ch; }
   .bar { max-width: calc(100vw - 32px); }
+}
+/* a phone turned sideways: too short for the bottom strip, so the thumbnails
+   go back to a narrow column on the left */
+@media (max-height: 500px) and (pointer: coarse) {
+  .body { flex-direction: row; }
+  .thumbs {
+    order: 0; width: 120px; flex-direction: column; align-items: safe center; overflow-x: hidden; overflow-y: auto;
+    border-top: 0; border-right: 1px solid var(--line);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; }

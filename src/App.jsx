@@ -22,7 +22,7 @@ const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const ADD_SIZE = 14; // new text, in pt
 const ADD_COLOR = "#000000";
 const STAMP_WIDTH = 200; // new images and signatures, in pt
-const PHONE = "(max-width: 700px)";
+const PHONE = "(max-width: 700px), (max-height: 500px) and (pointer: coarse)"; // keep in sync with index.css
 
 // Everything the user has changed, as one value: each change is one undo step.
 const EMPTY = { edits: {}, pastes: [], redactions: [], redactTerms: [], adds: [], fields: {}, order: [] };
