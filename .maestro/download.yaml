@@ -1,0 +1,13 @@
+# One download: the share sheet opens, then is dismissed. iOS only exposes the
+# sheet's labels to Maestro some of the time, so its dismiss handle is the check.
+appId: com.pdfowner.app
+---
+- tapOn: "Download"
+- extendedWaitUntil:
+    visible: "dismiss popup"
+    timeout: 15000
+- waitForAnimationToEnd
+- tapOn: "dismiss popup"
+- extendedWaitUntil:
+    notVisible: "dismiss popup"
+    timeout: 10000

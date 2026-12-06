@@ -1,0 +1,29 @@
+# Redact text, use the 3 free Pro downloads, and check the 4th shows the Apple paywall.
+appId: com.pdfowner.app
+---
+- runFlow: open.yaml
+- tapOn: "Find, replace and download options"
+- tapOn: "Find"
+- inputText: "08:42"
+- tapOn: "Redact matches"
+- assertVisible: "1 box added.*"
+- takeScreenshot: redacted
+- runFlow: download.yaml
+- takeScreenshot: share-sheet-done
+- runFlow: download.yaml
+- runFlow: download.yaml
+- tapOn: "Download"
+- extendedWaitUntil:
+    visible: "Unlock Pro"
+    timeout: 10000
+- assertVisible: "You've used your 3 free Pro downloads.*"
+- assertVisible: "Restore purchases"
+- assertVisible: "Terms"
+- assertVisible: "Privacy"
+- assertVisible: ".*renew automatically.*"
+- assertVisible: ".*Purchases go through Apple.*"
+# The simulator reports the US storefront, so the web checkout link is allowed here
+- assertVisible: ".*buy on pdfowner.com.*"
+- takeScreenshot: paywall
+- tapOn: "Not now"
+- assertNotVisible: "Unlock Pro"

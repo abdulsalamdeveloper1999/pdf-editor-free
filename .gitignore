@@ -24,3 +24,5 @@ dist-ssr
 *.sw?
 
 release
+.maestro/build/
+.maestro/out/
