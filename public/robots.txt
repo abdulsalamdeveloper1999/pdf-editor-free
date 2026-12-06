@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://pdf.asdevify.uk/sitemap.xml
+Sitemap: https://pdfowner.com/sitemap.xml

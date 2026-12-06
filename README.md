@@ -1,4 +1,4 @@
-# PDF Editor Free
+# PDF Owner
 
 Open a PDF, click any line to edit it in place, find/replace across the whole
 document, download the result. React + Vite, wrapped in Electron so it runs as a
@@ -20,13 +20,13 @@ choosing Open no longer works — Apple removed that bypass in macOS 15.) From a
 terminal the equivalent is:
 
 ```bash
-xattr -dr com.apple.quarantine "/Applications/PDF Editor Free.app"
+xattr -dr com.apple.quarantine "/Applications/PDF Owner.app"
 ```
 
 **Windows** SmartScreen says "Windows protected your PC" — choose **More info**,
 then **Run anyway**.
 
-**Linux** — make the AppImage executable first: `chmod +x PDF-Editor-Free-*.AppImage`
+**Linux** — make the AppImage executable first: `chmod +x PDF-Owner-*.AppImage`
 
 Notarizing (macOS) and signing (Windows) would remove these warnings, but both
 need paid developer accounts.

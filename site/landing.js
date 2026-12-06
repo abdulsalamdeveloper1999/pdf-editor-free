@@ -23,7 +23,7 @@ ld.type = "application/ld+json";
 ld.textContent = JSON.stringify({
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
-  name: "PDF Editor Free",
+  name: "PDF Owner",
   applicationCategory: "BusinessApplication",
   operatingSystem: "Web browser, macOS",
   description: document.querySelector('meta[name="description"]').content,

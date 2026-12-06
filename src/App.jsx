@@ -866,13 +866,13 @@ export default function App() {
       )}
 
       <header className="top">
-        <a className="brand" href="/" title="PDF Editor Free home">
+        <a className="brand" href="/" title="PDF Owner home">
           <svg className="mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <rect width="24" height="24" rx="6" fill="currentColor" />
             <path d="M8 6h5.5L17 9.5V18H8z" fill="#fff" />
             <path d="M10 12.5h5M10 15h3.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
           </svg>
-          <span className="name">PDF Editor Free</span>
+          <span className="name">PDF Owner</span>
         </a>
         {pages.length > 0 && (
           <div className="doc">

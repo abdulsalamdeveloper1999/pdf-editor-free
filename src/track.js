@@ -1,8 +1,8 @@
 // Anonymous usage counts with Umami Cloud: no cookies, no IP kept, and never
 // file names, text or document content. Only the website counts; the desktop
 // app and local dev send nothing.
-const SITE = "pdf.asdevify.uk";
-const WEBSITE_ID = "53969a6c-24c2-46a9-989d-29ceb506cafd"; // Umami > Websites > pdf.asdevify.uk > Website ID
+const SITE = "pdfowner.com";
+const WEBSITE_ID = "53969a6c-24c2-46a9-989d-29ceb506cafd"; // Umami > Websites > pdfowner.com > Website ID
 
 if (WEBSITE_ID && globalThis.location?.hostname === SITE) {
   const s = document.createElement("script");

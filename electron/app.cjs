@@ -36,7 +36,7 @@ function createWindow({ show = true } = {}) {
     minHeight: 480,
     show,
     backgroundColor: '#f3f4f6',
-    title: 'PDF Editor Free',
+    title: 'PDF Owner',
     webPreferences: { contextIsolation: true, nodeIntegration: false },
   });
 

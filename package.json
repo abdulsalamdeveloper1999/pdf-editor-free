@@ -43,7 +43,7 @@
   "description": "Edit PDF text in place, with find and replace",
   "build": {
     "appId": "com.abdulsalamdeveloper1999.pdf-editor-free",
-    "productName": "PDF Editor Free",
+    "productName": "PDF Owner",
     "directories": {
       "output": "release"
     },
