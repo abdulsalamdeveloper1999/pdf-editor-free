@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { CHECKOUT, FREE_DOWNLOADS, PLANS, activate } from "./pro";
+import { buyInStore, native, restoreStore, storePrices, webCheckoutAllowed } from "./native";
 import { track } from "./track";
 
 // Shown when a download uses Pro features and the free ones are used up.
@@ -8,7 +9,27 @@ export default function Paywall({ onClose, onUnlocked }) {
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [prices, setPrices] = useState(null); // app only: Apple prices by plan
+  const [webOk, setWebOk] = useState(!native); // app only: US App Store may link to web checkout
   useEffect(() => dlg.current.showModal(), []);
+  useEffect(() => {
+    if (!native) return;
+    storePrices().then(setPrices, () => setPrices({}));
+    webCheckoutAllowed().then(setWebOk);
+  }, []);
+
+  // app only: an Apple purchase or restore; a cancelled purchase just closes the sheet
+  async function store(run, what) {
+    setBusy(true);
+    setError("");
+    try {
+      if (await run()) return onUnlocked();
+      setError(what === "restore" ? "No Pro purchase found for this Apple ID." : "");
+    } catch (err) {
+      if (!/cancel/i.test(err.message)) setError(err.message || "The App Store couldn't complete this.");
+    }
+    setBusy(false);
+  }
 
   async function unlock(e) {
     e.preventDefault();
@@ -31,23 +52,51 @@ export default function Paywall({ onClose, onUnlocked }) {
         watermark removal need Pro. Everything else stays free.
       </p>
       <div className="plans">
-        {PLANS.map((p) => (
-          <a
-            key={p.id}
-            className={`plan${p.id === "yearly" ? " best" : ""}`}
-            href={CHECKOUT[p.id] || undefined}
-            target="_blank"
-            rel="noreferrer"
-            aria-disabled={!CHECKOUT[p.id]}
-            onClick={() => track("plan-clicked", { plan: p.id, from: "paywall" })}
-          >
-            <b>{p.name}</b>
-            <span className="price">{p.price}</span>
-            <span className="per">{p.per}</span>
-            {p.note && <span className="tag">{p.note}</span>}
-          </a>
-        ))}
+        {PLANS.map((p) => {
+          const body = (
+            <>
+              <b>{p.name}</b>
+              <span className="price">{native ? (prices?.[p.id] ?? "…") : p.price}</span>
+              <span className="per">{p.per}</span>
+              {p.note && <span className="tag">{p.note}</span>}
+            </>
+          );
+          const cls = `plan${p.id === "yearly" ? " best" : ""}`;
+          return native ? (
+            <button key={p.id} className={cls} disabled={busy || !prices?.[p.id]} onClick={() => store(() => buyInStore(p.id))}>
+              {body}
+            </button>
+          ) : (
+            <a
+              key={p.id}
+              className={cls}
+              href={CHECKOUT[p.id] || undefined}
+              target="_blank"
+              rel="noreferrer"
+              aria-disabled={!CHECKOUT[p.id]}
+              onClick={() => track("plan-clicked", { plan: p.id, from: "paywall" })}
+            >
+              {body}
+            </a>
+          );
+        })}
       </div>
+      {native && (
+        <p className="fine">
+          Monthly and Yearly renew automatically until you cancel in Settings › Apple ID › Subscriptions, at least 24 hours
+          before the period ends. Payment is charged to your Apple ID. <a href="/terms.html" target="_blank">Terms</a> ·{" "}
+          <a href="/privacy.html" target="_blank">Privacy</a> ·{" "}
+          <button className="link" disabled={busy} onClick={() => store(restoreStore, "restore")}>
+            Restore purchases
+          </button>
+          {webOk && (
+            <>
+              {" "}
+              · Or <a href="https://pdfowner.com/#pricing" target="_blank" rel="noreferrer">buy on pdfowner.com</a> and enter the key below.
+            </>
+          )}
+        </p>
+      )}
       <form className="key" onSubmit={unlock}>
         <label htmlFor="licence">Already bought? Enter your licence key from the receipt email.</label>
         <div className="row">
@@ -58,7 +107,10 @@ export default function Paywall({ onClose, onUnlocked }) {
         </div>
         {error && <p className="error">{error}</p>}
       </form>
-      <p className="fine">Your files still never leave this device. Only the key is checked with our payment provider, Dodo Payments.</p>
+      <p className="fine">
+        Your files still never leave this device.{" "}
+        {native ? "Purchases go through Apple; a key is checked with Dodo Payments." : "Only the key is checked with our payment provider, Dodo Payments."}
+      </p>
       <div className="row end">
         <button onClick={() => dlg.current.close()}>Not now</button>
       </div>

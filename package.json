@@ -14,6 +14,7 @@
     "smoke": "vite build && electron electron/smoke.cjs"
   },
   "devDependencies": {
+    "@capacitor/cli": "^9.1.0",
     "@expo-google-fonts/arimo": "^0.4.3",
     "@expo-google-fonts/courier-prime": "^0.4.1",
     "@expo-google-fonts/dancing-script": "^0.4.2",
@@ -95,5 +96,13 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/abdulsalamdeveloper1999/pdf-editor-free.git"
+  },
+  "dependencies": {
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/core": "^9.1.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/ios": "^9.1.0",
+    "@capacitor/share": "^9.0.2",
+    "@capgo/native-purchases": "^9.0.0"
   }
 }

@@ -1,0 +1,7 @@
+{
+  "appId": "com.pdfowner.app",
+  "appName": "PDF Owner",
+  "webDir": "dist",
+  "server": { "appStartPath": "/app/index.html" },
+  "ios": { "contentInset": "always" }
+}

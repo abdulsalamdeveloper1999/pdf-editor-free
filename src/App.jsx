@@ -4,7 +4,8 @@ import { PDFDocument } from "pdf-lib";
 import PdfPage, { Thumb, viewport } from "./PdfPage";
 import Signature from "./Signature";
 import Paywall from "./Paywall";
-import { FREE_DOWNLOADS, allowPro, freeLeft, licence, recheck } from "./pro";
+import { FREE_DOWNLOADS, allowPro, freeLeft, hasPro, recheck } from "./pro";
+import { native, onOpenedFile, refreshStore, saveFile } from "./native";
 import { track } from "./track";
 import { clearSession, loadSession, saveSession } from "./session";
 import { applyPastes } from "./paste";
@@ -127,7 +128,10 @@ export default function App() {
   const [stamp, setStamp] = useState(null); // { bytes, ratio } image or signature to place
   const [signing, setSigning] = useState(false);
   const [paywall, setPaywall] = useState(false);
-  useEffect(() => void recheck(), []);
+  useEffect(() => {
+    recheck();
+    refreshStore();
+  }, []);
   const [password, setPassword] = useState("");
   const [sheet, setSheet] = useState(false); // phone: the side panel, shown as a bottom sheet
   const [resume, setResume] = useState(null); // auto-saved session offered on the start screen
@@ -183,6 +187,9 @@ export default function App() {
   const vpOf = (i) => viewport(pages[i].page, SCALE * zoom, rotOf(i));
 
   const open = async (file) => file && load(new Uint8Array(await file.arrayBuffer()), file.name);
+  const openRef = useRef(open);
+  openRef.current = open;
+  useEffect(() => onOpenedFile((f) => openRef.current(f)), []);
 
   // `now`: edits to put back, from the auto-saved session
   async function load(bytes, fileName, now) {
@@ -348,7 +355,7 @@ export default function App() {
         track("pro-tool", { tool });
       }
   });
-  const proNote = () => (freeLeft() < FREE_DOWNLOADS && !licence() ? ` (${freeLeft()} free Pro download${freeLeft() === 1 ? "" : "s"} left)` : "");
+  const proNote = () => (freeLeft() < FREE_DOWNLOADS && !hasPro() ? ` (${freeLeft()} free Pro download${freeLeft() === 1 ? "" : "s"} left)` : "");
 
   // The one place an edited document is built. Preview and export MUST go
   // through this: a preview that used different inputs from the export is
@@ -661,13 +668,7 @@ export default function App() {
       if (pro && !proOk()) return setStatus("Not saved — this file uses Pro features");
       let bytes = await arrangePages(edited, order);
       if (password) bytes = await encryptPdf(bytes, password);
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(
-        new Blob([bytes.slice()], { type: "application/pdf" }),
-      );
-      a.download = `${name.current.replace(/\.pdf$/i, "")}-edited.pdf`;
-      a.click();
-      URL.revokeObjectURL(a.href);
+      await saveFile(`${name.current.replace(/\.pdf$/i, "")}-edited.pdf`, bytes);
       downloaded.current = hist.now;
       const badAdds = adds.filter((x) => bad.includes(x.id)).length;
       const badEdits = bad.length - badAdds;
@@ -866,7 +867,7 @@ export default function App() {
       )}
 
       <header className="top">
-        <a className="brand" href="/" title="PDF Owner home">
+        <a className="brand" href={native ? undefined : "/"} title={native ? undefined : "PDF Owner home"}>
           <svg className="mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <rect width="24" height="24" rx="6" fill="currentColor" />
             <path d="M8 6h5.5L17 9.5V18H8z" fill="#fff" />
@@ -1054,14 +1055,18 @@ export default function App() {
                 </div>
               )}
               <h2>Open a PDF to start editing</h2>
-              <p>Drop a file anywhere in this window, or choose one from your computer.</p>
+              <p>
+                {native
+                  ? "Choose one from Files, or share a PDF to PDF Owner from Mail or another app."
+                  : "Drop a file anywhere in this window, or choose one from your computer."}
+              </p>
               <button className="primary" onClick={() => fileRef.current.click()}>
                 Choose PDF <kbd>{key("O")}</kbd>
               </button>
               <ul>
                 <li><Icon name="text" /> Change text right on the page, scanned pages included</li>
                 <li><Icon name="redact" /> Redact text so it is removed from the file, not just covered</li>
-                <li><Icon name="folder" /> Find and replace across a whole folder of PDFs</li>
+                {"showDirectoryPicker" in window && <li><Icon name="folder" /> Find and replace across a whole folder of PDFs</li>}
               </ul>
               {status && <p className="note">{status}</p>}
               <p className="legal">

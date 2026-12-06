@@ -1,0 +1,42 @@
+{
+  "identifier" : "6C2B7E10",
+  "nonRenewingSubscriptions" : [],
+  "products" : [
+    {
+      "displayPrice" : "69.99",
+      "familyShareable" : false,
+      "internalID" : "6754000001",
+      "localizations" : [ { "description" : "Unlock Pro for good", "displayName" : "Pro Lifetime", "locale" : "en_US" } ],
+      "productID" : "com.pdfowner.app.pro.lifetime",
+      "referenceName" : "Pro Lifetime",
+      "type" : "NonConsumable"
+    }
+  ],
+  "settings" : { "_storefront" : "USA" },
+  "subscriptionGroups" : [
+    {
+      "id" : "21500001",
+      "localizations" : [],
+      "name" : "Pro",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [], "codeOffers" : [], "winBackOffers" : [],
+          "displayPrice" : "6.99", "familyShareable" : false, "groupNumber" : 2,
+          "internalID" : "6754000002", "introductoryOffer" : null,
+          "localizations" : [ { "description" : "Pro, renews monthly", "displayName" : "Pro Monthly", "locale" : "en_US" } ],
+          "productID" : "com.pdfowner.app.pro.monthly", "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "Pro Monthly", "subscriptionGroupID" : "21500001", "type" : "RecurringSubscription"
+        },
+        {
+          "adHocOffers" : [], "codeOffers" : [], "winBackOffers" : [],
+          "displayPrice" : "39.99", "familyShareable" : false, "groupNumber" : 1,
+          "internalID" : "6754000003", "introductoryOffer" : null,
+          "localizations" : [ { "description" : "Pro, renews yearly", "displayName" : "Pro Yearly", "locale" : "en_US" } ],
+          "productID" : "com.pdfowner.app.pro.yearly", "recurringSubscriptionPeriod" : "P1Y",
+          "referenceName" : "Pro Yearly", "subscriptionGroupID" : "21500001", "type" : "RecurringSubscription"
+        }
+      ]
+    }
+  ],
+  "version" : { "major" : 4, "minor" : 0 }
+}

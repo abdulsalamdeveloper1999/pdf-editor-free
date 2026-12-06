@@ -28,6 +28,7 @@ export const FREE_DOWNLOADS = 3;
 const API = `https://${TEST ? "test" : "live"}.dodopayments.com/licenses/`;
 const KEY = "pro-licence";
 const USED = "pro-free-used";
+export const STORE_FLAG = "pro-store"; // set by native.js while this Apple ID owns Pro
 
 export const licence = () => {
   try {
@@ -36,11 +37,13 @@ export const licence = () => {
     return null;
   }
 };
+// Pro is unlocked by a Dodo key or, in the iPhone app, an Apple purchase.
+export const hasPro = () => !!licence() || localStorage.getItem(STORE_FLAG) === "1";
 export const freeLeft = () => Math.max(0, FREE_DOWNLOADS - (Number(localStorage.getItem(USED)) || 0));
 
 // May a download that uses Pro features go ahead? Uses up a free one if needed.
 export function allowPro() {
-  if (licence()) return true;
+  if (hasPro()) return true;
   const left = freeLeft();
   if (!left) {
     track("paywall-shown");

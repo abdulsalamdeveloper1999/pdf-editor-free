@@ -30,6 +30,7 @@
 }
 
 * { box-sizing: border-box; }
+html { background: var(--chrome); }
 body { margin: 0; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--desk); }
 button, input { font: inherit; color: inherit; }
 h2, h3, p { margin: 0; }
@@ -272,7 +273,9 @@ dialog.paywall { width: min(560px, calc(100vw - 24px)); }
 }
 .plan:hover { border-color: var(--accent); }
 .plan.best { border: 2px solid var(--accent); }
-.plan[aria-disabled="true"] { opacity: .55; pointer-events: none; }
+.plan[aria-disabled="true"], button.plan:disabled { opacity: .55; pointer-events: none; }
+button.plan { height: auto; background: none; font: inherit; }
+.paywall button.link { height: auto; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; }
 .plan .price { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
 .plan .per { color: var(--muted); font-size: 12px; }
 .plan .tag { margin-top: 6px; font-size: 11px; font-weight: 600; color: var(--accent); }

@@ -21,3 +21,13 @@ test('free Pro downloads run out, then a licence lets them through', () => {
   localStorage.setItem('pro-licence', 'not json');
   assert.equal(licence(), null); // a damaged entry is no licence
 });
+
+test('an Apple purchase unlocks Pro like a key does', async () => {
+  const { hasPro, STORE_FLAG } = await import('./pro.js');
+  localStorage.removeItem('pro-licence');
+  assert.equal(hasPro(), false);
+  localStorage.setItem(STORE_FLAG, '1');
+  assert.equal(hasPro(), true);
+  assert.equal(allowPro(), true);
+  localStorage.removeItem(STORE_FLAG);
+});
