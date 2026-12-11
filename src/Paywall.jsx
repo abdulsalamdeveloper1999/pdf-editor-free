@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CHECKOUT, FREE_DOWNLOADS, PLANS, activate } from "./pro";
+import { CHECKOUT, FREE_DOWNLOADS, PLANS, activate, launchCode } from "./pro";
 import { buyInStore, native, restoreStore, storePrices, webCheckoutAllowed } from "./native";
 import { track } from "./track";
 
@@ -11,7 +11,12 @@ export default function Paywall({ onClose, onUnlocked }) {
   const [error, setError] = useState("");
   const [prices, setPrices] = useState(null); // app only: Apple prices by plan
   const [webOk, setWebOk] = useState(!native); // app only: US App Store may link to web checkout
-  useEffect(() => dlg.current.showModal(), []);
+  const code = launchCode();
+  // focus the title, not the first plan, so no plan opens looking selected
+  useEffect(() => {
+    dlg.current.showModal();
+    dlg.current.querySelector("h2").focus();
+  }, []);
   useEffect(() => {
     if (!native) return;
     storePrices().then(setPrices, () => setPrices({}));
@@ -46,11 +51,16 @@ export default function Paywall({ onClose, onUnlocked }) {
 
   return (
     <dialog ref={dlg} className="paywall" onClose={onClose}>
-      <h2>Unlock Pro</h2>
+      <h2 tabIndex={-1}>Unlock Pro</h2>
       <p className="lede">
         You've used your {FREE_DOWNLOADS} free Pro downloads. Redaction, OCR, folder find and replace, password protection and
         watermark removal need Pro. Everything else stays free.
       </p>
+      {code && webOk && (
+        <p className="launch-code">
+          Thanks for trying PDF Owner at launch. Use code <b>{code}</b> for 30% off{native ? " on pdfowner.com" : " at checkout"}, until 31 January.
+        </p>
+      )}
       <div className="plans">
         {PLANS.map((p) => {
           const body = (

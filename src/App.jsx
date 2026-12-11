@@ -4,7 +4,7 @@ import { PDFDocument } from "pdf-lib";
 import PdfPage, { Thumb, viewport } from "./PdfPage";
 import Signature from "./Signature";
 import Paywall from "./Paywall";
-import { FREE_DOWNLOADS, allowPro, freeLeft, hasPro, recheck } from "./pro";
+import { FREE_DOWNLOADS, PLANS, allowPro, freeLeft, hasPro, launchFree, recheck } from "./pro";
 import { native, onOpenedFile, refreshStore, saveFile } from "./native";
 import { track } from "./track";
 import { clearSession, loadSession, saveSession } from "./session";
@@ -355,7 +355,7 @@ export default function App() {
         track("pro-tool", { tool });
       }
   });
-  const proNote = () => (freeLeft() < FREE_DOWNLOADS && !hasPro() ? ` (${freeLeft()} free Pro download${freeLeft() === 1 ? "" : "s"} left)` : "");
+  const proNote = () => (freeLeft() < FREE_DOWNLOADS && !hasPro() && !launchFree() ? ` (${freeLeft()} free Pro download${freeLeft() === 1 ? "" : "s"} left)` : "");
 
   // The one place an edited document is built. Preview and export MUST go
   // through this: a preview that used different inputs from the export is
@@ -911,6 +911,13 @@ export default function App() {
           )}
         </div>
       </header>
+      {launchFree() && !hasPro() && (
+        <div className="notice launch">
+          <span>
+            Launch offer: every Pro feature is free until 8 January.{native ? "" : ` Pro is normally from ${PLANS[0].price} a month.`}
+          </span>
+        </div>
+      )}
 
       {pages.length > 0 && (
         <div className="tools">

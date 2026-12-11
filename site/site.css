@@ -136,3 +136,4 @@ footer .wrap span { margin-right: auto; }
   .prices { grid-template-columns: 1fr; }
   section { padding: 64px 0; }
 }
+.launch-bar { margin: 0; padding: 10px 16px; background: #0b7a75; color: #fff; font-weight: 500; text-align: center; }

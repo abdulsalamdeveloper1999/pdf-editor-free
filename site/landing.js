@@ -1,7 +1,14 @@
 // Prices and checkout links come from one place, src/pro.js, which the editor
 // uses too. Also writes the page's structured data from them.
-import { CHECKOUT, PLANS } from "../src/pro.js";
+import { CHECKOUT, PLANS, launchFree } from "../src/pro.js";
 import { track } from "../src/track.js";
+
+// Launch offer copy: shown until the date in src/pro.js, then the usual copy comes back.
+if (launchFree()) {
+  document.getElementById("launch-price").textContent = PLANS[0].price;
+  for (const el of document.querySelectorAll("[data-launch]")) el.hidden = false;
+  for (const el of document.querySelectorAll("[data-launch-off]")) el.hidden = true;
+}
 
 const tpl = document.getElementById("plan");
 for (const p of PLANS) {

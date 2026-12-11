@@ -24,6 +24,18 @@ export const PLANS = [
   { id: "lifetime", name: "Lifetime", price: "$69.99", per: "once", note: "Pay once, keep it" },
 ];
 export const FREE_DOWNLOADS = 3;
+// Launch offer: every Pro feature is free for everyone, on every platform,
+// until the end of 8 January 2027 (UTC). Free downloads aren't used up meanwhile.
+export const LAUNCH_ENDS = Date.UTC(2027, 0, 9);
+export const launchFree = (now = Date.now()) => now < LAUNCH_ENDS;
+// Afterwards, anyone who used Pro during the launch sees a 30% off code in the
+// paywall until the end of 31 January 2027 (UTC). Web checkout only: Apple
+// purchases can't take it. Shown only once the code below is filled in.
+export const LAUNCH_CODE = "LAUNCH30"; // the code made in Dodo Payments > Discounts
+export const CODE_ENDS = Date.UTC(2027, 1, 1);
+const LAUNCH_USER = "pro-launch-user";
+export const launchCode = (now = Date.now(), code = LAUNCH_CODE) =>
+  code && !launchFree(now) && now < CODE_ENDS && localStorage.getItem(LAUNCH_USER) === "1" ? code : null;
 
 const API = `https://${TEST ? "test" : "live"}.dodopayments.com/licenses/`;
 const KEY = "pro-licence";
@@ -44,6 +56,10 @@ export const freeLeft = () => Math.max(0, FREE_DOWNLOADS - (Number(localStorage.
 // May a download that uses Pro features go ahead? Uses up a free one if needed.
 export function allowPro() {
   if (hasPro()) return true;
+  if (launchFree()) {
+    localStorage.setItem(LAUNCH_USER, "1");
+    return true;
+  }
   const left = freeLeft();
   if (!left) {
     track("paywall-shown");

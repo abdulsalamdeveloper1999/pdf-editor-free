@@ -17,6 +17,9 @@
     <script type="module" src="/site/landing.js"></script>
   </head>
   <body>
+    <p class="launch-bar" data-launch hidden>
+      Launch offer: every Pro feature is free until 8 January. Pro is normally from <span id="launch-price"></span> a month.
+    </p>
     <header class="wrap nav">
       <a class="brand" href="/">
         <img src="/favicon.svg" width="28" height="28" alt="" />
@@ -136,7 +139,7 @@
         <div class="wrap">
           <div class="head">
             <h2>Free to use. Pro when you need it.</h2>
-            <p>Your first three downloads that use Pro tools are free, so you can check the results before you pay.</p>
+            <p><span data-launch hidden>Every Pro tool is free until 8 January while we launch. After that, your</span><span data-launch-off>Your</span> first three downloads that use Pro tools are free, so you can check the results before you pay.</p>
           </div>
           <div class="prices">
             <div class="price free">
@@ -176,7 +179,7 @@
             <summary>Is it actually free?</summary>
             <p>
               Editing text, filling forms, signing, highlighting, commenting and the page tools are free with no limits and no
-              watermark on your file. Pro tools are free for your first three downloads.
+              watermark on your file. <span data-launch hidden>Pro tools are free for everyone until 8 January while we launch, then free</span><span data-launch-off>Pro tools are free</span> for your first three downloads.
             </p>
           </details>
           <details>
