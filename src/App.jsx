@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getDocument } from "./pdfjs";
 import { PDFDocument } from "pdf-lib";
 import PdfPage, { Thumb, viewport } from "./PdfPage";
@@ -716,6 +716,56 @@ export default function App() {
 
   const zoomBy = (dir) =>
     setZoom((z) => (dir > 0 ? ZOOMS.find((n) => n > z + 0.01) : ZOOMS.findLast((n) => n < z - 0.01)) ?? z);
+  // Pinch to zoom on touch screens: the view scales live while the fingers move, then the pages
+  // re-render at the new zoom when they lift, with the point between the fingers kept in place.
+  const zoomNow = useRef(zoom);
+  zoomNow.current = zoom;
+  const pinchScroll = useRef(null);
+  const hasPages = pages.length > 0;
+  useEffect(() => {
+    const m = mainRef.current;
+    if (!m) return undefined;
+    let p = null;
+    const gap = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    function start(e) {
+      if (e.touches.length !== 2) return;
+      const r = m.getBoundingClientRect();
+      const x = (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left;
+      const y = (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top;
+      p = { d: gap(e.touches), z: zoomNow.current, x, y, k: 1 };
+      m.style.transformOrigin = `${x}px ${y}px`;
+    }
+    function move(e) {
+      if (!p || e.touches.length !== 2) return;
+      e.preventDefault();
+      p.k = Math.min(ZOOMS.at(-1), Math.max(ZOOMS[0], (p.z * gap(e.touches)) / p.d)) / p.z;
+      m.style.transform = `scale(${p.k})`;
+    }
+    function end() {
+      if (!p) return;
+      const { k, z, x, y } = p;
+      p = null;
+      m.style.transform = "";
+      if (Math.abs(k - 1) < 0.01) return;
+      pinchScroll.current = [(m.scrollLeft + x) * k - x, (m.scrollTop + y) * k - y];
+      setZoom(z * k);
+    }
+    m.addEventListener("touchstart", start, { passive: true });
+    m.addEventListener("touchmove", move, { passive: false });
+    m.addEventListener("touchend", end);
+    m.addEventListener("touchcancel", end);
+    return () => {
+      m.removeEventListener("touchstart", start);
+      m.removeEventListener("touchmove", move);
+      m.removeEventListener("touchend", end);
+      m.removeEventListener("touchcancel", end);
+    };
+  }, [hasPages]);
+  useLayoutEffect(() => {
+    const at = pinchScroll.current;
+    pinchScroll.current = null;
+    if (at) mainRef.current?.scrollTo(...at);
+  }, [zoom]);
   // the zoom at which `page` fills the width of the view
   function fitZoom(page, rot) {
     const m = mainRef.current;
@@ -948,7 +998,7 @@ export default function App() {
             <button onClick={() => zoomBy(-1)} disabled={zoom <= ZOOMS[0]} aria-label="Zoom out">
               <Icon name="minus" />
             </button>
-            <span>{Math.round(zoom * 100)}%</span>
+            <span>{`${Math.round(zoom * 100)}%`}</span>
             <button onClick={() => zoomBy(1)} disabled={zoom >= ZOOMS.at(-1)} aria-label="Zoom in">
               <Icon name="plus" />
             </button>

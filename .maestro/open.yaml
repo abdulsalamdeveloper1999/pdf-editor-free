@@ -1,4 +1,5 @@
-# Fresh install, then open ticket.pdf from Files > On My iPhone (run.sh puts it there).
+# Fresh install, then open ticket.pdf by searching Files (run.sh puts it in On My iPhone on the
+# simulator; on a real phone it can be anywhere, e.g. Downloads after AirDrop).
 appId: com.pdfowner.app
 ---
 - launchApp:
@@ -9,11 +10,12 @@ appId: com.pdfowner.app
 - assertVisible: "Choose one from Files.*"
 - assertNotVisible: "Find and replace across a whole folder.*"
 - tapOn: "Choose PDF.*"
-- tapOn: "Browse"
+- tapOn: "Search"
+- inputText: "ticket"
+- waitForAnimationToEnd
+# The first search result; tapping it by label lands on the keyboard on a real iPhone.
 - tapOn:
-    text: "On My iPhone"
-    optional: true
-- tapOn: "ticket, pdf.*"
+    point: "18%,36%"
 - extendedWaitUntil:
     visible: "NORTHVALE RAIL"
     timeout: 30000

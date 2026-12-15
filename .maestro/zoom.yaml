@@ -1,0 +1,12 @@
+# The zoom % shows on phones, and the buttons change it. Pinch can't be driven here: check it by hand.
+appId: com.pdfowner.app
+---
+- runFlow: open.yaml
+- assertVisible: "\\d+%"
+- copyTextFrom: "\\d+%"
+- tapOn: "Zoom in"
+- assertNotVisible: ${maestro.copiedText}
+- takeScreenshot: zoom-in
+- tapOn: "Zoom out"
+- tapOn: "Zoom out"
+- takeScreenshot: zoom-out

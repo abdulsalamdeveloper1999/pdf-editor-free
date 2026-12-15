@@ -1,0 +1,18 @@
+# Launch offer (until 8 January): banner shows and Pro downloads never hit the paywall.
+appId: com.pdfowner.app
+---
+- runFlow: open.yaml
+- assertVisible: "Launch offer: every Pro feature is free until 8 January.*"
+- takeScreenshot: launch-banner
+- tapOn: "Find, replace and download options"
+- tapOn: "Find"
+- inputText: "08:42"
+- tapOn: "Redact matches"
+- assertVisible: "1 box added.*"
+- takeScreenshot: redacted
+- runFlow: download.yaml
+- runFlow: download.yaml
+- runFlow: download.yaml
+- runFlow: download.yaml
+- assertNotVisible: "Unlock Pro"
+- takeScreenshot: fourth-download-no-paywall

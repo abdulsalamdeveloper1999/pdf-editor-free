@@ -104,7 +104,7 @@ button.icon-only { width: 32px; padding: 0; }
 .zoom button.fit { width: auto; padding: 0 10px; border-color: var(--line); margin-left: 6px; }
 .zoom span { width: 46px; text-align: center; font-variant-numeric: tabular-nums; }
 
-.body { flex: 1; display: flex; min-height: 0; }
+.body { flex: 1; display: flex; min-height: 0; overflow: clip; /* a pinch scales main past its box */ }
 .thumbs {
   width: 168px; flex: none; overflow: auto; padding: 14px 0; display: flex; flex-direction: column; align-items: center; gap: 14px;
   background: var(--chrome); border-right: 1px solid var(--line);
@@ -319,7 +319,8 @@ button.plan { height: auto; background: none; font: inherit; }
   .tools .seg { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .tools .seg button { flex-shrink: 0; }
   .zoom { flex-shrink: 0; }
-  .seg .label, .zoom .fit, .zoom span { display: none; }
+  .seg .label, .zoom .fit { display: none; }
+  .zoom span { width: 40px; font-size: 13px; }
   .seg button { width: 38px; padding: 0; }
   .zoom { margin-left: auto; }
 

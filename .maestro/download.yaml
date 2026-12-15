@@ -7,7 +7,9 @@ appId: com.pdfowner.app
     visible: "dismiss popup"
     timeout: 15000
 - waitForAnimationToEnd
-- tapOn: "dismiss popup"
+# Tap the dimmed page above the sheet; tapping the handle by label misses on a real iPhone.
+- tapOn:
+    point: "50%,30%"
 - extendedWaitUntil:
     notVisible: "dismiss popup"
     timeout: 10000
