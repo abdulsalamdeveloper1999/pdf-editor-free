@@ -5,18 +5,17 @@
 // ponytail: a cleared localStorage gives the free downloads back; stopping
 // that needs accounts and a server.
 
-// From the Dodo Payments dashboard. These are TEST mode values: test cards
-// only. Going live: set TEST to false and paste the live business ID and
-// product IDs (live products are created separately).
+// From the Dodo Payments dashboard, Live mode. For test cards, set TEST to true
+// and use the test product IDs (test and live products are separate).
 import { track } from "./track.js";
 
-const TEST = true;
+const TEST = false;
 export const BUSINESS_ID = "bus_0NtRbpRtF2Nr9RGqKNMHy"; // Settings > Business: a key from another business is refused
 const buy = (product) => `https://${TEST ? "test." : ""}checkout.dodopayments.com/buy/${product}?quantity=1`;
 export const CHECKOUT = {
-  monthly: buy("pdt_0NtRcWXzSbHzmJxws5O22"),
-  yearly: buy("pdt_0NtRcnEFmmW7rSsUhRn6U"),
-  lifetime: buy("pdt_0NtRcyoDeOEjq0pIGHdkf"),
+  monthly: buy("pdt_0Nu91ZR5WHBb55bGiZeNN"),
+  yearly: buy("pdt_0Nu91ZIgzFXt4WRe2JWzD"),
+  lifetime: buy("pdt_0Nu91Z84xh8XrODKLSA2X"),
 };
 export const PLANS = [
   { id: "monthly", name: "Monthly", price: "$6.99", per: "a month" },
