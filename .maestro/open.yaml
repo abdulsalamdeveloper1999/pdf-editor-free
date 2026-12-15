@@ -11,12 +11,13 @@ appId: com.pdfowner.app
 - assertNotVisible: "Find and replace across a whole folder.*"
 - tapOn: "Choose PDF.*"
 - tapOn: "Search"
-- inputText: "ticket"
+# FILE: name searched for in Files; TITLE: text on its first page. Default: ticket.pdf.
+- inputText: ${FILE || 'ticket'}
 - waitForAnimationToEnd
 # The first search result; tapping it by label lands on the keyboard on a real iPhone.
 - tapOn:
     point: "18%,36%"
 - extendedWaitUntil:
-    visible: "NORTHVALE RAIL"
+    visible: ${TITLE || 'NORTHVALE RAIL'}
     timeout: 30000
 - takeScreenshot: opened

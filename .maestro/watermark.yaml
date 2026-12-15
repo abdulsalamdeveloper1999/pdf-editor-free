@@ -1,0 +1,25 @@
+# Watermark remover: the tiled CONFIDENTIAL mark is found and removed from both pages,
+# while body text with the same word stays. Put watermark.pdf on the phone first.
+appId: com.pdfowner.app
+---
+- runFlow:
+    file: open.yaml
+    env:
+      FILE: watermark
+      TITLE: HARBOUR LIGHT QUARTERLY
+- extendedWaitUntil:
+    visible: "Watermark found.*"
+    timeout: 15000
+- takeScreenshot: watermark-found
+- tapOn: "Remove it"
+- extendedWaitUntil:
+    visible: "Watermark removed.*"
+    timeout: 15000
+- assertNotVisible: "Watermark found.*"
+- takeScreenshot: watermark-removed
+# Body text keeps the word: Find should still count it once per page (checked on the screenshot).
+- tapOn: "Find, replace and download options"
+- tapOn: "Find"
+- inputText: "CONFIDENTIAL"
+- takeScreenshot: watermark-find
+- runFlow: download.yaml
