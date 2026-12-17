@@ -250,3 +250,24 @@ test('a longer edit to sideways text is not squeezed against the page edge', asy
   assert.equal(t.str, 'Sideways note changed');
   assert.deepEqual(t.transform.slice(0, 4).map(Math.round), [0, 12, -12, 0]);
 });
+
+test('edits a line whose bullet is WinAnsi 0x7F and keeps its double space', async () => {
+  // as some generators write it, and as pdf.js reports it: "• Example use / XYZ"
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([400, 120]);
+  page.drawText('seed', { x: 0, y: 0, size: 1, font });
+  const ctx = page.node.context;
+  const key = [...page.node.Resources().lookup(PDFName.of('Font'), PDFDict).keys()][0];
+  const src = `BT ${key.toString()} 8 Tf 1 0 0 1 20 60 Tm (\\177  Example use / XYZ) Tj ET`;
+  page.node.set(PDFName.of('Contents'), ctx.register(ctx.flateStream(Uint8Array.from(src, (c) => c.charCodeAt(0)))));
+  const loaded = await PDFDocument.load(await doc.save());
+  const { bytes, failed } = await applyEdits(loaded, [
+    { id: 'a', pageIndex: 0, from: '• Example use / XYZ', to: '• Example use / JUST EAT' },
+  ]);
+  assert.deepEqual(failed, []);
+  assert.match((await runsOf(bytes)).map((r) => r.str).join(''), /Example use \/ JUST EAT/);
+  const out = await PDFDocument.load(bytes);
+  const stream = Buffer.from(decodePDFRawStream(out.getPages()[0].node.Contents()).decode()).toString('latin1');
+  assert.match(stream, /<(7f|95)20204578616d706c6520757365202f204a55535420454154>/i); // bullet, then both spaces kept
+});

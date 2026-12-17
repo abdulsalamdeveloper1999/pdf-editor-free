@@ -24,6 +24,7 @@ const latin1 = (b, s, e) => {
 };
 
 // WinAnsi differs from Latin-1 only in 0x80-0x9f.
+const UNUSED_WIN = [0x7f, 0x81, 0x8d, 0x8f, 0x90, 0x9d];
 const WIN_HIGH = {
   0x80: "€",
   0x82: "‚",
@@ -337,7 +338,10 @@ export function buildMap(fontDict) {
   if (!toUni) {
     toUni = new Map();
     for (let c = 0; c < 256; c++)
-      toUni.set(c, WIN_HIGH[c] ?? String.fromCharCode(c));
+      if (!UNUSED_WIN.includes(c)) toUni.set(c, WIN_HIGH[c] ?? String.fromCharCode(c));
+    // WinAnsi's unused codes show a bullet (PDF spec, Annex D), and some
+    // writers use 0x7F for "•". Added last so a typed "•" still encodes as 0x95.
+    for (const c of UNUSED_WIN) toUni.set(c, "•");
   }
   const fromUni = new Map();
   for (const [code, s] of toUni)
@@ -531,12 +535,44 @@ function fit(op, origText, newText, at, geom) {
   if (room > 0 && want > room) op.hscale = Math.max((room / want) * 100, 1);
 }
 
+// Where `from` sits in `text`: pos(k) is the text index of from's k-th char,
+// or null if absent. pdf.js reports "•  Example" as "• Example", so a space
+// run in `from` matches any whitespace run in the file.
+function locate(text, from) {
+  const at = text.indexOf(from);
+  if (at >= 0) return (k) => at + k;
+  const parts = from.split(/(\s+)/).filter(Boolean);
+  const src = parts.map((p) => (/^\s/.test(p) ? "(\\s+)" : `(${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`));
+  const m = new RegExp(src.join(""), "d").exec(text);
+  if (!m) return null;
+  return (k) => {
+    let p = 0;
+    for (let g = 0; g < parts.length; g++) {
+      const [s, e] = m.indices[g + 1];
+      if (k === p + parts[g].length) return e;
+      if (k < p + parts[g].length) return Math.min(s + (k - p), e);
+      p += parts[g].length;
+    }
+    return m.indices[0][1];
+  };
+}
+
 function spliceOp(op, from, to, geom) {
   if (!op.ok) return false;
   const text = opText(op);
-  const at = text.indexOf(from);
-  if (at < 0) return false;
-  const end = at + from.length;
+  const pos = locate(text, from);
+  if (!pos) return false;
+  const runAt = pos(0);
+
+  // Rewrite only what changed, so untouched spacing stays as the file had it.
+  let p = 0;
+  while (p < from.length && p < to.length && from[p] === to[p]) p++;
+  let s = 0;
+  while (s < from.length - p && s < to.length - p && from.at(-1 - s) === to.at(-1 - s)) s++;
+  if (p + s === from.length) s > 0 ? s-- : p--; // pure insertion: take one neighbour along
+  const at = pos(p);
+  const end = pos(from.length - s);
+  to = to.slice(p, to.length - s);
 
   let off = 0;
   let first = -1;
@@ -567,7 +603,7 @@ function spliceOp(op, from, to, geom) {
   op.elems.splice(first, last - first + 1, { str: true, bytes });
   op.texts.splice(first, last - first + 1, merged);
   op.dirty = true;
-  fit(op, text, opText(op), at, geom);
+  fit(op, text, opText(op), runAt, geom);
   return true;
 }
 
