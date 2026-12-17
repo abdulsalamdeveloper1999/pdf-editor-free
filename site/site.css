@@ -43,7 +43,8 @@ a:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px soli
 .hero h1 { font-size: clamp(40px, 5.6vw, 68px); }
 .hero h1 mark { background: linear-gradient(transparent 58%, var(--marker) 58%, var(--marker) 92%, transparent 92%); color: inherit; padding: 0 .04em; }
 .hero .lede { margin: 22px 0 32px; font-size: 20px; color: var(--muted); max-width: 34ch; }
-.hero .cta { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; }
+.cta { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; }
+.cta .store img { display: block; height: 48px; width: auto; }
 .hero .cta small { color: var(--muted); font-size: 14px; }
 
 /* the sheet being edited: the page's one visual */
