@@ -1,4 +1,4 @@
-import { FONTS } from "./fonts";
+import { FONTS } from "./fonts.js";
 
 // Finds which bundled font a scanned page is set in: each OCR line is drawn in
 // a candidate font, stretched to the line's width, and compared with the scan.
@@ -98,6 +98,24 @@ function fit(scan, l, f) {
   };
 }
 
+// Spread of the gaps between neighbouring letters' centres, relative to their
+// mean, over the page's words. Typewriter text has one pitch for every letter
+// (measured 0.04-0.07 through OCR); proportional fonts 0.2-0.27. null if the
+// lines carry no letter boxes.
+export function pitchSpread(lines) {
+  const gaps = [];
+  for (const l of lines)
+    for (const w of l.words ?? []) {
+      const c = (w.symbols ?? []).map((s) => (s.bbox.x0 + s.bbox.x1) / 2);
+      for (let i = 1; i < c.length; i++) gaps.push(c[i] - c[i - 1]);
+    }
+  if (gaps.length < 10) return null;
+  const mean = gaps.reduce((a, b) => a + b, 0) / gaps.length;
+  const sd = Math.sqrt(gaps.reduce((a, b) => a + (b - mean) ** 2, 0) / gaps.length);
+  return sd / mean;
+}
+const MONO_SPREAD = 0.12;
+
 // lines: tesseract lines on `canvas`. Returns one { font, size, x, score } per
 // line. ponytail: one family per page (weight per line); a page mixing a serif
 // heading with sans body gets the majority family for both.
@@ -119,7 +137,12 @@ export async function matchFonts(canvas, lines) {
 
   // Each sampled line votes for its best family; ties go to the higher total.
   // Voting keeps a few odd lines (old-style digits, OCR slips) from deciding.
-  const families = [...new Set(FONTS.map((f) => f.family))];
+  // A monospaced font only competes on typewriter text: stretched to a line's
+  // width it can out-score every proportional font on a face we don't ship,
+  // and edits then come out in Courier.
+  const spread = pitchSpread(lines);
+  const typed = spread != null && spread < MONO_SPREAD;
+  const families = [...new Set(FONTS.filter((f) => typed || !f.mono).map((f) => f.family))];
   const tally = new Map(families.map((fam) => [fam, { votes: 0, total: 0 }]));
   const sample = lines
     .map((_, i) => i)
