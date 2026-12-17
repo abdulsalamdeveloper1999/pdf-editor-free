@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { CHECKOUT, FREE_DOWNLOADS, PLANS, activate, launchCode } from "./pro";
+import { CHECKOUT, FREE_DOWNLOADS, PLANS, activate, launchCode, launchFree } from "./pro";
 import { buyInStore, native, restoreStore, storePrices, webCheckoutAllowed } from "./native";
 import { track } from "./track";
 
-// Shown when a download uses Pro features and the free ones are used up.
+// Shown when a download uses Pro features and the free ones are used up, or from the launch banner.
 export default function Paywall({ onClose, onUnlocked }) {
   const dlg = useRef(null);
   const [key, setKey] = useState("");
@@ -53,7 +53,9 @@ export default function Paywall({ onClose, onUnlocked }) {
     <dialog ref={dlg} className="paywall" onClose={onClose}>
       <h2 tabIndex={-1}>Unlock Pro</h2>
       <p className="lede">
-        You've used your {FREE_DOWNLOADS} free Pro downloads. Redaction, OCR, folder find and replace, password protection and
+        {launchFree()
+          ? "Every Pro feature is free until 8 January. After that, redaction, OCR"
+          : `You've used your ${FREE_DOWNLOADS} free Pro downloads. Redaction, OCR`}, folder find and replace, password protection and
         watermark removal need Pro. Everything else stays free.
       </p>
       {code && webOk && (

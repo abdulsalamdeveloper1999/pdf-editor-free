@@ -966,6 +966,9 @@ export default function App() {
           <span>
             Launch offer: every Pro feature is free until 8 January.{native ? "" : ` Pro is normally from ${PLANS[0].price} a month.`}
           </span>
+          <button className="primary" onClick={() => setPaywall(true)}>
+            See Pro plans
+          </button>
         </div>
       )}
 

@@ -1,0 +1,75 @@
+# App Review demo for a screen recording on a physical iPhone: from the home screen, launch the app,
+# open a PDF from Files, edit text, zoom, redact, save through the share sheet, then the Pro plans
+# from the launch banner. The app is already installed (no reinstall on camera); "hold" waits keep
+# each step on screen long enough to watch.
+appId: com.pdfowner.app
+---
+- stopApp
+- pressKey: home
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+- launchApp:
+    stopApp: true
+- extendedWaitUntil:
+    visible: "Choose PDF.*"
+    timeout: 20000
+# start clean: drop last run's saved session, and close iOS's one-time dictation prompt if it shows
+- runFlow:
+    when:
+      visible: "Enable Dictation.*"
+    commands:
+      - tapOn: "Not Now"
+- runFlow:
+    when:
+      visible: "Discard"
+    commands:
+      - tapOn: "Discard"
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+- tapOn: "Choose PDF.*"
+- tapOn: "Search"
+- inputText: "ticket"
+- waitForAnimationToEnd
+# the first search result; tapping it by label lands on the keyboard on a real iPhone
+- tapOn:
+    point: "18%,36%"
+- extendedWaitUntil:
+    visible: "NORTHVALE RAIL"
+    timeout: 30000
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+# edit a line of text in place
+- tapOn: "Edit text"
+- tapOn: "Jordan Taylor"
+- eraseText: 20
+- inputText: "Alex Morgan"
+- hideKeyboard
+- assertVisible: "Alex Morgan"
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+# zoom in and back out
+- tapOn: "Zoom in"
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+- tapOn: "Zoom out"
+# redact the departure time so it is removed from the file
+- tapOn: "Find, replace and download options"
+- tapOn: "Find"
+- inputText: "08:42"
+# close the keyboard so the panel buttons show
+- tapOn: "Done"
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+- tapOn: "Redact matches"
+- assertVisible: "1 box added.*"
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+# save the edited PDF through the share sheet
+- runFlow: download.yaml
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+# paid features: the Apple purchase screen from the launch banner
+- tapOn: "See Pro plans"
+- extendedWaitUntil:
+    visible: "Restore purchases"
+    timeout: 10000
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+- swipe:
+    direction: UP
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold
+- tapOn: "Not now"
+- evalScript: ${(function () { const t = Date.now(); while (Date.now() - t < 2500); })()} # hold

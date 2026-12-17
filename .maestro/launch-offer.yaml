@@ -1,9 +1,19 @@
-# Launch offer (until 8 January): banner shows and Pro downloads never hit the paywall.
+# Launch offer (until 8 January): banner shows, its "See Pro plans" opens the Apple purchase screen,
+# and Pro downloads never hit the paywall.
 appId: com.pdfowner.app
 ---
 - runFlow: open.yaml
 - assertVisible: "Launch offer: every Pro feature is free until 8 January.*"
 - takeScreenshot: launch-banner
+- tapOn: "See Pro plans"
+- extendedWaitUntil:
+    visible: "Unlock Pro"
+    timeout: 10000
+- assertVisible: "Every Pro feature is free until 8 January. After that.*"
+- assertVisible: "Restore purchases"
+- takeScreenshot: pro-plans
+- tapOn: "Not now"
+- assertNotVisible: "Unlock Pro"
 - tapOn: "Find, replace and download options"
 - tapOn: "Find"
 - inputText: "08:42"
