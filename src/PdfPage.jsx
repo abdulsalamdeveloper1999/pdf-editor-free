@@ -111,7 +111,7 @@ const textTransform = (a) => {
 };
 
 // Something the user added: drag to move, click to select (text: to edit).
-function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, onRemove }) {
+function Added({ a, vp, failed, pending, selected, onSelect, onMove, onResize, onChange, onRemove }) {
   const ref = useRef(null);
   const [off, setOff] = useState(null); // { id, sx, sy, dx, dy, resize } while dragging
   // one finger drags; a second one means a pinch (App resizes or zooms), so the drag is dropped
@@ -119,7 +119,8 @@ function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, 
     if (a.kind === "text" && document.activeElement === ref.current) return; // editing: the caret moves
     e.preventDefault();
     e.stopPropagation();
-    if (off) return setOff(null);
+    if (off || !e.isPrimary) return setOff(null);
+    if (a.kind === "image") onSelect();
     e.currentTarget.setPointerCapture(e.pointerId);
     const resize = !!e.target.closest(".grip");
     setOff({ id: e.pointerId, sx: e.clientX, sy: e.clientY, dx: 0, dy: 0, resize });
@@ -134,11 +135,14 @@ function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, 
   const cancel = (e) => mine(e) && setOff(null);
   const up = (e) => {
     if (!mine(e)) return;
+    if (e.currentTarget.closest("[data-pinch]")) return setOff(null);
     // the end point comes from this event: the last move may not have rendered
     const [dx, dy] = [e.clientX - off.sx, e.clientY - off.sy];
     setOff(null);
-    if (Math.abs(dx) + Math.abs(dy) > 3) off.resize ? onResize(scaleOf(dx, dy)) : onMove(...keep(dx, dy));
-    else {
+    if (Math.abs(dx) + Math.abs(dy) > 3) {
+      if (off.resize) onResize(scaleOf(dx, dy));
+      else onMove(...keep(dx, dy));
+    } else {
       onSelect();
       if (a.kind === "text") ref.current.focus();
     }
@@ -161,10 +165,11 @@ function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, 
     a.kind === "image"
       ? [clamp(dx, -b.left, vp.width - b.left - b.width), clamp(dy, -b.top, vp.height - b.top - b.height)]
       : [dx, dy];
-  // the corner grip scales by whichever way the finger went further, no larger than the page
+  // The corner grip keeps the opposite corner fixed.
   const scaleOf = (dx, dy) => {
-    const k = Math.abs(dx) >= Math.abs(dy) ? (b.width + dx) / b.width : (b.height + dy) / b.height;
-    return clamp(k, 8 / b.width, Math.min((vp.width - b.left) / b.width, (vp.height - b.top) / b.height));
+    // Project the drag onto the diagonal so small vertical drift on a thin signature is harmless.
+    const k = 1 + (dx * b.width + dy * b.height) / (b.width ** 2 + b.height ** 2);
+    return clamp(k, Math.min(1, 24 / b.width), Math.min((vp.width - b.left) / b.width, (vp.height - b.top) / b.height));
   };
   const url = useMemo(() => a.bytes && URL.createObjectURL(new Blob([a.bytes])), [a.bytes]);
   useEffect(() => () => url && URL.revokeObjectURL(url), [url]);
@@ -233,14 +238,20 @@ function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, 
         data-id={a.id}
         {...drag}
         onKeyDown={remove}
-        aria-label={a.kind === "comment" ? `Comment: ${a.text}` : a.kind}
-        style={{ left: b.left + mx, top: b.top + my, width: b.width * grow, height: b.height * grow }}
+        aria-label={a.kind === "comment" ? `Comment: ${a.text}` : a.signature ? "Signature" : a.kind}
+        style={{
+          "--preview": url ? `url(${url})` : undefined,
+          left: b.left + mx,
+          top: b.top + my,
+          width: b.width * grow,
+          height: b.height * grow,
+        }}
       >
         {/* the picture itself moves with the finger, not just an outline */}
-        {a.kind === "image" && off && <img className="ghost" src={url} alt="" draggable={false} />}
+        {a.kind === "image" && (off || (pending && selected)) && <img className="ghost" src={url} alt="" draggable={false} />}
         {a.kind === "image" && selected && <span className="grip" aria-hidden="true" />}
       </div>
-      {selected && (
+      {selected && a.kind !== "image" && (
         <Bar at={{ left: b.left, top: a.kind === "comment" ? b.top + b.height + 6 : b.top, bottom: b.top + b.height }} below={a.kind === "comment"}>
           {a.kind === "comment" && <Note text={a.text} onDone={(text) => (text.trim() ? onChange({ text }) : onRemove())} />}
           <button onClick={onRemove}>Delete</button>
@@ -359,7 +370,7 @@ export default function PdfPage({
       className={`page${mode ? ` mode-${mode}` : ""}`}
       data-page={at}
       style={{ width: vp.width, height: vp.height }}
-      onPointerDown={(e) => (e.target === e.currentTarget || e.target.classList.contains("layer")) && onSelect(null)}
+      onClick={(e) => (e.target === e.currentTarget || e.target.classList.contains("layer") || e.target.classList.contains("tx")) && onSelect(null)}
     >
       <canvas ref={canvasRef} />
       <div className="layer">
@@ -464,6 +475,7 @@ export default function PdfPage({
           a={a}
           vp={vp}
           failed={failed.has(a.id)}
+          pending={stale}
           selected={selected === a.id}
           onSelect={() => onSelect(a.id)}
           onMove={(dx, dy) => onMoveAdd(a.id, dx, dy)}
