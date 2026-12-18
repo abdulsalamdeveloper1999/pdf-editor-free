@@ -19,7 +19,7 @@ function pageList(pages) {
   return runs ? `pages ${n[0]}–${n.at(-1)}` : `pages ${n.slice(0, 6).join(", ")}${n.length > 6 ? "…" : ""}`;
 }
 
-export default function WatermarkPanel({ scan, removed, focus, onFocus, onRemove, before, onBefore, onTap, onClose, Icon, compact }) {
+export default function WatermarkPanel({ scan, working, removed, focus, onFocus, onRemove, before, onBefore, onTap, onClose, Icon, compact }) {
   const open = scan.items.filter((it) => !removed.has(it.id));
   const removable = open.filter((it) => !it.unreliable);
   const done = scan.items.length - open.length;
@@ -33,9 +33,10 @@ export default function WatermarkPanel({ scan, removed, focus, onFocus, onRemove
           </button>
         </h3>
         {scan.state === "running" && (
-          <p className="note" role="status">
-            Checking for watermarks{scan.total ? ` — page ${scan.done} of ${scan.total}` : "…"}
-          </p>
+          <div className="scan-progress" role="status">
+            <progress max={scan.total || undefined} value={scan.total ? scan.done : undefined} aria-label="Checking for watermarks" />
+            <p className="note">Checking for watermarks{scan.total ? ` — page ${scan.done} of ${scan.total}` : "…"}</p>
+          </div>
         )}
         {scan.state === "failed" && <p className="note warn" role="alert">Could not check this file for watermarks — {scan.error}</p>}
         {scan.signed && (
@@ -65,7 +66,7 @@ export default function WatermarkPanel({ scan, removed, focus, onFocus, onRemove
                     <span className="mark-done">Removed</span>
                   ) : (
                     !it.unreliable && (
-                      <button className="mark-remove" onClick={() => onRemove([it])}>
+                      <button className="mark-remove" disabled={working} onClick={() => onRemove([it])}>
                         Remove
                       </button>
                     )
@@ -77,7 +78,7 @@ export default function WatermarkPanel({ scan, removed, focus, onFocus, onRemove
         )}
         <div className="mark-actions">
           {removable.length > 1 && (
-            <button className="primary" onClick={() => onRemove(removable)}>
+            <button className="primary" disabled={working} onClick={() => onRemove(removable)}>
               Remove all {removable.length}
             </button>
           )}
