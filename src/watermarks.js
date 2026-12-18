@@ -41,6 +41,26 @@ const hash = (bytes) => {
   for (const b of bytes) h = Math.imul(h ^ b, 16777619);
   return `${bytes.length}:${h >>> 0}`;
 };
+// A shape's path with its position taken out: the same logo drawn at another
+// place gives the same signature, so its copies group together.
+const shapeSig = (key, bytes) => {
+  let base = null;
+  let n = 0;
+  const out = [];
+  for (const tok of Buffer.from(bytes).toString("latin1").split(/\s+/)) {
+    if (!tok) continue;
+    const v = Number(tok);
+    if (Number.isNaN(v) || /^[a-zA-Z*]/.test(tok)) {
+      out.push(tok);
+      continue;
+    }
+    if (base === null) base = [];
+    base[n % 2] ??= v;
+    out.push(((v - base[n % 2]) + 0).toFixed(2));
+    n++;
+  }
+  return `${key}|${out.join(" ")}`;
+};
 const median = (xs) => (xs.length ? [...xs].sort((a, b) => a - b)[xs.length >> 1] : 0);
 const pause = () => new Promise((ok) => setTimeout(ok, 0)); // let the page paint between pages
 
@@ -77,7 +97,7 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
   const texts = new Map(); // style key -> { style, faint, runs: [{ page, text, box }] }
   const bodySizes = [];
   const pictures = new Map(); // image key -> { pages, boxes, ca, see, share, centred, w, h }
-  const shapes = new Map(); // shape run hash -> { bytes, pages, boxes, ... }
+  const shapes = new Map(); // shape signature -> { needles, pages, regions, ... }
   const tagged = { pages: new Set(), regions: {} };
   const addRegion = (regions, i, b) => (regions[i] ??= []).push(b);
 
@@ -118,14 +138,16 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
         }
         const k = keyOf(xo);
         const d = xo.dict;
-        if (!pictures.has(k)) pictures.set(k, { pages: new Set(), regions: {}, ca: 1, see: false, share: 0, centred: false, xo });
+        if (!pictures.has(k)) pictures.set(k, { solid: { pages: new Set(), regions: {}, share: 0, centred: false }, faint: { pages: new Set(), regions: {}, share: 0, centred: false }, ca: 1, see: false, xo });
         const p = pictures.get(k);
-        p.pages.add(i);
-        addRegion(p.regions, i, a);
+        // kept apart: if any are faint, removePicture leaves the solid ones
+        const draws = ca < 1 ? p.faint : p.solid;
+        draws.pages.add(i);
+        addRegion(draws.regions, i, a);
         p.ca = Math.min(p.ca, ca);
         p.see ||= d.has(PDFName.of("SMask")) || d.has(PDFName.of("Mask"));
-        p.share = Math.max(p.share, area(a) / (pw * ph));
-        p.centred ||= centre(a);
+        draws.share = Math.max(draws.share, area(a) / (pw * ph));
+        draws.centred ||= centre(a);
       },
       onPath(p, bytes) {
         if (p.wm) {
@@ -146,12 +168,18 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
         const run = list.slice(a, z + 1);
         a = z + 1;
         const first = run[0];
-        const faint = first.ca < 1 || first.lum >= 0.55 || first.pattern;
+        const faint = first.ca < 1 || first.soft || first.lum >= 0.55 || first.pattern;
         if (!faint || !run.some((q) => q.curvy || q.pattern)) continue;
         const needle = bytes.subarray(first.start, run.at(-1).end);
+        const sig = shapeSig(first.key, needle);
+        if (!shapes.has(sig)) shapes.set(sig, { needles: [], seen: new Set(), pages: new Set(), regions: {}, first, count: run.length, share: 0, fine: 0 });
+        const s = shapes.get(sig);
+        // a copy found in two streams (a form drawn twice) is cut once
         const h = hash(needle);
-        if (!shapes.has(h)) shapes.set(h, { bytes: needle, pages: new Set(), regions: {}, first, count: run.length, share: 0, fine: 0 });
-        const s = shapes.get(h);
+        if (!s.seen.has(h)) {
+          s.seen.add(h);
+          s.needles.push(needle);
+        }
         const box = run.reduce((u, q) => union(u, q.box), null);
         s.pages.add(i);
         addRegion(s.regions, i, box);
@@ -215,7 +243,8 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
     });
   }
 
-  for (const [key, p] of pictures) {
+  for (const [key, pic] of pictures) {
+    const p = { ...pic, ...(pic.faint.pages.size ? pic.faint : pic.solid) };
     // a page-sized opaque picture is the page itself (a scan or background): its pixels are checked below
     if (p.share > 0.8 && !p.see && p.ca >= 1) continue;
     const confidence = clamp(0.15 + (p.ca < 1 ? 0.35 : 0) + (p.see && p.share > 0.15 ? 0.25 : 0) + (many(p.pages) ? 0.2 : 0) + (p.share > 0.1 ? 0.1 : 0) + (p.centred ? 0.1 : 0));
@@ -229,12 +258,12 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
     const confidence = clamp(0.3 + (f.ca < 1 ? 0.2 : 0) + (f.lum >= 0.55 ? 0.1 : 0) + (f.pattern ? 0.1 : 0) + (many(s.pages) ? 0.2 : 0) + (s.share > 0.08 ? 0.1 : 0) + (s.count >= 3 ? 0.05 : 0));
     items.push({
       kind: "vector",
-      label: `Vector ${f.pattern ? "pattern fill" : s.count > 1 ? `shapes (${s.count})` : "shape"}${f.ca < 1 ? ", see-through" : ", light"}`,
+      label: `Vector ${f.pattern ? "pattern fill" : s.count > 1 ? `shapes (${s.count})` : "shape"}${s.needles.length > 1 ? `, ${s.needles.length} copies` : ""}${f.ca < 1 || f.soft ? ", see-through" : ", light"}`,
       confidence,
       pages: s.pages,
       regions: s.regions,
       caution: s.fine >= FINE_LINE.paths ? "A fine-line pattern like this is often a security background." : null,
-      spec: { kind: "bytes", bytes: s.bytes },
+      spec: { kind: "bytes", bytes: s.needles },
     });
   }
 
