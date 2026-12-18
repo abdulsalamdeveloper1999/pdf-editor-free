@@ -9,20 +9,25 @@ import { native, onOpenedFile, refreshStore, saveFile } from "./native";
 import { track } from "./track";
 import { clearSession, loadSession, saveSession } from "./session";
 import { applyPastes } from "./paste";
-import { NOTE, applyAdditions, corners } from "./additions";
+import { NOTE, applyAdditions, corners, onPage } from "./additions";
 import { appendPdf, arrangePages } from "./pages";
 import { encryptPdf } from "./encrypt";
 import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
-import { findText, findWatermark, redact, removeWatermark, scrubStrings, wipedBy } from "./redact";
-import { blackenJpeg } from "./jpeg";
+import { cleanImageMarks, findText, findWatermark, redact, removeWatermark, scrubStrings, wipedBy } from "./redact";
+import { blackenJpeg, rgbaJpeg } from "./jpeg";
 import { savePdf } from "./pdf";
 import { countMatches, replaceMatches } from "./text";
 import { editFor, readPage, writeEdits } from "./edits";
 import { inFolder, redactInPdf, replaceInPdf } from "./batch";
 
 const SCALE = 1.5; // 100% zoom, in CSS px per PDF unit
+const LAUNCH_HIDDEN = "launch-banner-hidden";
+const moreTools = (el) => {
+  el.classList.toggle("more-left", el.scrollLeft > 2);
+  el.classList.toggle("more-right", el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
+};
 const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const ADD_SIZE = 14; // new text, in pt
 const ADD_COLOR = "#000000";
@@ -101,6 +106,7 @@ export default function App() {
   const [matchCase, setMatchCase] = useState(false);
   const [status, setStatus] = useState("");
   const [failed, setFailed] = useState(new Set());
+  const [redrawn, setRedrawn] = useState({}); // id -> bundled font a run was redrawn in
   const [placed, setPlaced] = useState({});
   const [stale, setStale] = useState(false);
   const original = useRef(null); // untouched bytes for pdf-lib (pdf.js consumes its copy)
@@ -127,6 +133,10 @@ export default function App() {
   const [selected, setSelected] = useState(null); // id of the selected addition
   const [stamp, setStamp] = useState(null); // { bytes, ratio } image or signature to place
   const [signing, setSigning] = useState(false);
+  // the signature made this time the app is open, offered again on the next Sign (kept in memory only)
+  const [lastSig, setLastSig] = useState(null);
+  // the launch offer bar, once closed, stays closed on this device
+  const [launchHidden, setLaunchHidden] = useState(() => localStorage.getItem(LAUNCH_HIDDEN) === "1");
   const [paywall, setPaywall] = useState(false);
   useEffect(() => {
     recheck();
@@ -186,7 +196,21 @@ export default function App() {
   const rotOf = (i) => order.find((o) => o.i === i)?.rot ?? 0;
   const vpOf = (i) => viewport(pages[i].page, SCALE * zoom, rotOf(i));
 
-  const open = async (file) => file && load(new Uint8Array(await file.arrayBuffer()), file.name);
+  // a file saved from a link can keep the link's escapes: "My%20file.pdf"
+  const plainName = (n) => {
+    try {
+      return decodeURIComponent(n);
+    } catch {
+      return n;
+    }
+  };
+  // opening another file over changes not yet downloaded asks first: the auto-saved
+  // session is replaced by the new file, so they could not be got back
+  const open = async (file) => {
+    if (!file) return;
+    if (unsaved && !confirm(`Your changes to "${name.current}" aren't downloaded yet. Open "${plainName(file.name)}" and lose them?`)) return;
+    load(new Uint8Array(await file.arrayBuffer()), plainName(file.name));
+  };
   const openRef = useRef(open);
   openRef.current = open;
   useEffect(() => onOpenedFile((f) => openRef.current(f)), []);
@@ -197,12 +221,15 @@ export default function App() {
     setResume(null);
     const seq = ++opened.current;
     try {
-      original.current = bytes.slice();
-      name.current = fileName;
+      const copy = bytes.slice(); // pdf.js takes over `bytes`
       const task = getDocument({ data: bytes });
       const pdf = await task.promise;
       const out = [];
       for (let n = 1; n <= pdf.numPages; n++) out.push(await loadPage(await pdf.getPage(n), n));
+      // another file was opened meanwhile, or this one failed: the open one stays as it was
+      if (seq !== opened.current) return task.destroy();
+      original.current = copy;
+      name.current = fileName;
       basePages.current = out.map((p) => p.page);
       baseCount.current = out.length;
       // free the previous file's documents
@@ -219,6 +246,10 @@ export default function App() {
       setStale(false);
       setDraft(null);
       setSelected(null);
+      setRedrawn({});
+      setMode(null);
+      setStamp(null);
+      setSigning(false);
       setPassword("");
       setDocId((d) => d + 1);
       setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}`);
@@ -231,7 +262,6 @@ export default function App() {
         setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}, ${scanned} scanned (read with OCR)`);
     } catch (err) {
       if (seq !== opened.current) return;
-      setPages([]);
       setStatus(`Could not open this PDF — ${err.message}`);
     }
   }
@@ -244,11 +274,11 @@ export default function App() {
     try {
       for (const [k, p] of scanned.entries()) {
         setStatus(`Reading scanned page ${p.num} (${k + 1} of ${scanned.length})…`);
-        const { items, styles } = await ocrPage(p.page, p.num);
+        const { items, styles, marked } = await ocrPage(p.page, p.num);
         if (seq !== opened.current) return 0;
         setPages((prev) =>
           prev.map((q) =>
-            q.num === p.num ? { ...q, items: mergeOcr(q.items, items), styles: { ...q.styles, ...styles } } : q,
+            q.num === p.num ? { ...q, items: mergeOcr(q.items, items), styles: { ...q.styles, ...styles }, marked } : q,
           ),
         );
       }
@@ -296,7 +326,7 @@ export default function App() {
   // Text under a redaction box, or in a removed watermark, is going away: it
   // can't be edited or found.
   const covered = (it) => {
-    if (!it.ocr && watermarks.some((w) => wipedBy(it, w.cut))) return true;
+    if (!it.ocr && watermarks.some((w) => w.cut && wipedBy(it, w.cut))) return true;
     const size = Math.hypot(it.transform[2], it.transform[3]);
     const [x, y] = [it.transform[4], it.transform[5]];
     const box = it.ocr ?? { left: x, right: x + it.width, bottom: y - 0.25 * size, top: y + size };
@@ -315,6 +345,12 @@ export default function App() {
   const textOf = (it) => edits[it.id] ?? it.str;
   // gone once removed (its text leaves allItems), back on Undo
   const mark = useMemo(() => findWatermark(allItems), [allItems]);
+  // scanned pages whose picture carries a watermark, not yet cleaned
+  const imageMarked = pages.filter((p) => p.marked && !watermarks.some((w) => w.image && w.pageIndex === p.num - 1)).map((p) => p.num - 1);
+  // a tap on the page must not open a slanted watermark copy for editing;
+  // the banner removes them, level text with the same words stays editable
+  const inMark = (it) =>
+    !!mark && !it.ocr && Math.abs(it.transform[1]) > 0.05 * Math.abs(it.transform[0]) && mark.text.includes(it.str.trim());
 
   const matches = useMemo(() => {
     if (!find) return [];
@@ -324,7 +360,7 @@ export default function App() {
   }, [allItems, edits, find, matchCase]);
 
   const total = matches.reduce((a, m) => a + m.n, 0);
-  const approx = allItems.filter((it) => it.ocr?.approx);
+  const approx = allItems.filter((it) => it.ocr?.approx || redrawn[it.id]);
   const changed = allItems.filter((it) => textOf(it) !== it.str);
   const editList = () =>
     changed.map((it) => editFor(it, pages[it.page - 1], textOf(it)));
@@ -332,8 +368,8 @@ export default function App() {
   const edited = changed.length || pastes.length || redactions.length || adds.length || watermarks.length;
   const currentBytes = async () => (edited ? (await buildEdited()).bytes : original.current.slice());
   // May this Pro work go ahead? Uses a free Pro download, or shows the paywall.
-  const proOk = () => {
-    const ok = allowPro();
+  const proOk = (check) => {
+    const ok = allowPro(check);
     if (!ok) setPaywall(true);
     return ok;
   };
@@ -367,7 +403,9 @@ export default function App() {
     let cut = [];
     if (redactions.length || redactTerms.length || watermarks.length) {
       const doc = await PDFDocument.load(bytes);
-      for (const w of watermarks) removeWatermark(doc, w.pageIndex, w.x, w.y);
+      for (const w of watermarks)
+        if (w.image) await cleanImageMarks(doc, w.pageIndex, { getDocument, jpeg: rgbaJpeg });
+        else removeWatermark(doc, w.pageIndex, w.x, w.y);
       cut = (await redact(doc, redactions, { jpeg: blackenJpeg, getDocument })).failed;
       // a searched-for term also goes from bookmarks, metadata and the like
       for (const t of redactTerms) scrubStrings(doc, t.find, t.matchCase);
@@ -379,10 +417,15 @@ export default function App() {
   const changeRedactions = setter("redactions");
   const changePastes = setter("pastes");
   const changeAdds = setter("adds");
+  // an image is kept on its page; a patch that changes nothing adds no undo step
   const patchAdd = (id, patch) =>
-    changeAdds((prev) =>
-      prev.map((a) => (a.id !== id || Object.entries(patch).every(([k, v]) => a[k] === v) ? a : { ...a, ...patch })),
-    );
+    changeAdds((prev) => {
+      const a = prev.find((x) => x.id === id);
+      if (!a) return prev;
+      let next = { ...a, ...patch };
+      if (next.kind === "image") next = { ...next, ...onPage(next, pages[next.pageIndex].page.view) };
+      return Object.keys(next).every((k) => next[k] === a[k]) ? prev : prev.map((x) => (x === a ? next : x));
+    });
   const removeAdd = (id) => changeAdds((prev) => prev.filter((a) => a.id !== id));
 
   // A screen-pixel drag, as a move in the page's own units.
@@ -399,19 +442,21 @@ export default function App() {
       ? { left: a.left + mx, right: a.right + mx, bottom: a.bottom + my, top: a.top + my }
       : { x: a.x + mx, y: a.y + my });
   }
-  // Image corner dragged by dx screen px: scales it, its top-left corner on screen staying put.
-  function resizeAdd(id, dx) {
+  // Image scaled by k: by its corner grip (its top-left corner on screen staying
+  // put) or by a pinch (`centre`: its middle staying put).
+  function resizeAdd(id, k, centre) {
     const a = adds.find((x) => x.id === id);
     const vp = vpOf(a.pageIndex);
     const topLeft = (b) => {
       const v = corners(b).map(([x, y]) => vp.convertToViewportPoint(x, y));
-      return [Math.min(...v.map((p) => p[0])), Math.min(...v.map((p) => p[1])), Math.max(...v.map((p) => p[0]))];
+      return [Math.min(...v.map((p) => p[0])), Math.min(...v.map((p) => p[1])), Math.max(...v.map((p) => p[0])), Math.max(...v.map((p) => p[1]))];
     };
-    const [l0, t0, r0] = topLeft(a);
-    const k = Math.max(8, r0 - l0 + dx) / (r0 - l0);
+    const [l0, t0, r0, b0] = topLeft(a);
     const b = { ...a, w: a.w * k, h: a.h * k };
-    const [l1, t1] = topLeft(b);
-    const [mx, my] = pdfDelta(a.pageIndex, l0 - l1, t0 - t1);
+    const [l1, t1, r1, b1] = topLeft(b);
+    const [mx, my] = centre
+      ? pdfDelta(a.pageIndex, (l0 + r0 - l1 - r1) / 2, (t0 + b0 - t1 - b1) / 2)
+      : pdfDelta(a.pageIndex, l0 - l1, t0 - t1);
     patchAdd(id, { w: b.w, h: b.h, x: a.x + mx, y: a.y + my });
   }
 
@@ -432,10 +477,9 @@ export default function App() {
       const [w, h] = [STAMP_WIDTH, STAMP_WIDTH * stamp.ratio];
       const c = corners({ x: 0, y: 0, w, h, rot });
       const id = crypto.randomUUID();
-      changeAdds((prev) => [
-        ...prev,
-        { id, kind: "image", pageIndex, x: cx - (c[0][0] + c[2][0]) / 2, y: cy - (c[0][1] + c[2][1]) / 2, w, h, rot, bytes: stamp.bytes },
-      ]);
+      const img = { id, kind: "image", pageIndex, x: cx - (c[0][0] + c[2][0]) / 2, y: cy - (c[0][1] + c[2][1]) / 2, w, h, rot, bytes: stamp.bytes };
+      // a tap near the edge places it just inside
+      changeAdds((prev) => [...prev, { ...img, ...onPage(img, pages[pageIndex].page.view) }]);
       setSelected(id);
     }
   }
@@ -445,11 +489,29 @@ export default function App() {
     try {
       const cut = [];
       const n = removeWatermark(await PDFDocument.load(await currentBytes()), pageIndex, x, y, cut);
-      if (!n) return setStatus("No watermark text there — click right on one of its letters");
+      if (!n) return removeImageMarks([pageIndex], true);
       const entry = { pageIndex, x, y, cut };
       change((d) => ({ ...d, watermarks: [...d.watermarks, entry] }));
       setStatus("");
       setToast({ text: `Watermark removed — ${n} cop${n === 1 ? "y" : "ies"} gone from every page`, at: Date.now(), entry });
+    } catch (err) {
+      setStatus(`Could not remove the watermark — ${err.message}`);
+    }
+  }
+  // A watermark baked into the pictures of `pageIndexes` (scans): painted out of
+  // the pixels. Tried on the current document first, so a miss says so.
+  async function removeImageMarks(pageIndexes, clicked) {
+    try {
+      setStatus("Removing the watermark from the page image…");
+      const doc = await PDFDocument.load(await currentBytes());
+      const hit = [];
+      for (const i of pageIndexes) if (await cleanImageMarks(doc, i, { getDocument })) hit.push(i);
+      if (!hit.length)
+        return setStatus(clicked ? "No watermark there — click right on one of its letters" : "No watermark found in the page image");
+      const entries = hit.map((pageIndex) => ({ pageIndex, image: true }));
+      change((d) => ({ ...d, watermarks: [...d.watermarks, ...entries] }));
+      setStatus("");
+      setToast({ text: `Watermark removed from the image of ${hit.length} page${hit.length === 1 ? "" : "s"}`, at: Date.now(), entry: entries[0] });
     } catch (err) {
       setStatus(`Could not remove the watermark — ${err.message}`);
     }
@@ -526,11 +588,12 @@ export default function App() {
       if (!dirty.size) built.current = null; // nothing edited: no old build to reuse
       if (dirty.size) {
         try {
-          const { bytes, failed: bad, placed: moved } = await buildEdited();
+          const { bytes, failed: bad, placed: moved, redrawn: drawn } = await buildEdited();
           if (dead) return; // a newer change started its own build
-          built.current = { bytes, failed: bad, placed: moved };
+          built.current = { bytes, failed: bad, placed: moved, redrawn: drawn };
           {
             setPlaced(moved);
+            setRedrawn(drawn);
             // a redaction that can't be cut shows red at once, not at save
             setFailed((prev) => {
               const ids = new Set(redactions.map((b) => b.id));
@@ -568,7 +631,12 @@ export default function App() {
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hist.now, docId]);
+  }, [hist.now, docId, changed.length]);
+  // restored edits on a scanned page apply once OCR has read its lines: the
+  // build above reruns, and Download must not take the build from before it
+  useEffect(() => {
+    if (changed.length) setStale(true);
+  }, [changed.length]);
 
   const jump = (id) =>
     document
@@ -653,9 +721,11 @@ export default function App() {
         bytes: edited,
         failed: bad,
         placed: moved,
+        redrawn: drawn,
       } = !stale && built.current ? built.current : await buildEdited();
       setFailed(new Set(bad));
       setPlaced(moved);
+      setRedrawn(drawn);
       // A file that only looks redacted is worse than no file.
       const uncut = redactions.filter((b) => bad.includes(b.id)).length;
       if (uncut) {
@@ -665,10 +735,11 @@ export default function App() {
         return;
       }
       const pro = redactions.length || redactTerms.length || watermarks.length || password || changed.some((it) => it.ocr);
-      if (pro && !proOk()) return setStatus("Not saved — this file uses Pro features");
+      if (pro && !proOk(true)) return setStatus("Not saved — this file uses Pro features");
       let bytes = await arrangePages(edited, order);
       if (password) bytes = await encryptPdf(bytes, password);
       await saveFile(`${name.current.replace(/\.pdf$/i, "")}-edited.pdf`, bytes);
+      if (pro) allowPro(); // a free Pro download is used only once the file is saved
       downloaded.current = hist.now;
       const badAdds = adds.filter((x) => bad.includes(x.id)).length;
       const badEdits = bad.length - badAdds;
@@ -685,6 +756,8 @@ export default function App() {
           (pro ? proNote() : ""),
       );
     } catch (err) {
+      // closing the iOS share sheet is not an error
+      if (/cancel/i.test(err.message)) return setStatus("Not saved — sharing was cancelled");
       setStatus(`Could not save — ${err.message}`);
       console.error(err);
     }
@@ -714,41 +787,78 @@ export default function App() {
     return () => removeEventListener("beforeunload", warn);
   }, [unsaved]);
 
-  const zoomBy = (dir) =>
-    setZoom((z) => (dir > 0 ? ZOOMS.find((n) => n > z + 0.01) : ZOOMS.findLast((n) => n < z - 0.01)) ?? z);
+  // A new zoom with the point (x, y) of the view staying where it is (the
+  // middle, unless a pinch says otherwise); dx, dy: the fingers also moved.
+  // ponytail: the page gaps don't scale, so far down a long file the anchor drifts a little
+  function zoomTo(next, x, y, dx = 0, dy = 0) {
+    const m = mainRef.current;
+    const k = next / zoomNow.current;
+    if (!m || Math.abs(k - 1) < 0.001) return;
+    [x, y] = [x ?? m.clientWidth / 2, y ?? m.clientHeight / 2];
+    pinchScroll.current = [(m.scrollLeft + x) * k - x - dx, (m.scrollTop + y) * k - y - dy];
+    setZoom(next);
+  }
+  // zooming out goes as far as the page fitting the width (below 50% on a phone)
+  const zoomBy = (dir) => {
+    const z = zoom;
+    const low = minZoom();
+    zoomTo((dir > 0 ? ZOOMS.find((n) => n > z + 0.01) : ZOOMS.findLast((n) => n < z - 0.01 && n >= low)) ??
+      (dir < 0 && low < z - 0.01 ? low : z));
+  };
   // Pinch to zoom on touch screens: the view scales live while the fingers move, then the pages
   // re-render at the new zoom when they lift, with the point between the fingers kept in place.
   const zoomNow = useRef(zoom);
   zoomNow.current = zoom;
   const pinchScroll = useRef(null);
+  const minZoomNow = useRef(null);
+  const resizeNow = useRef(null);
+  const zoomToNow = useRef(null);
   const hasPages = pages.length > 0;
   useEffect(() => {
     const m = mainRef.current;
     if (!m) return undefined;
     let p = null;
     const gap = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const mid = (t) => {
+      const r = m.getBoundingClientRect();
+      return [(t[0].clientX + t[1].clientX) / 2 - r.left, (t[0].clientY + t[1].clientY) / 2 - r.top];
+    };
     function start(e) {
       if (e.touches.length !== 2) return;
-      const r = m.getBoundingClientRect();
-      const x = (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left;
-      const y = (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top;
-      p = { d: gap(e.touches), z: zoomNow.current, x, y, k: 1 };
-      m.style.transformOrigin = `${x}px ${y}px`;
+      const [x, y] = mid(e.touches);
+      // two fingers on a selected picture (a signature) resize it, not the page
+      const el = [...e.touches].map((t) => t.target.closest?.(".add.image.selected")).find(Boolean);
+      p = { d: gap(e.touches), z: zoomNow.current, floor: minZoomNow.current(), x, y, k: 1, dx: 0, dy: 0, el };
+      (el ?? m).dataset.pinch = "1"; // a one-finger drag under it stops (PdfPage)
+      if (!el) m.style.transformOrigin = `${x}px ${y}px`;
     }
     function move(e) {
       if (!p || e.touches.length !== 2) return;
       e.preventDefault();
-      p.k = Math.min(ZOOMS.at(-1), Math.max(ZOOMS[0], (p.z * gap(e.touches)) / p.d)) / p.z;
-      m.style.transform = `scale(${p.k})`;
+      if (p.el) {
+        p.k = gap(e.touches) / p.d;
+        p.el.style.transform = `scale(${p.k})`;
+        return;
+      }
+      // the page follows the fingers: spread to zoom, move together to scroll
+      p.k = Math.min(ZOOMS.at(-1), Math.max(p.floor, (p.z * gap(e.touches)) / p.d)) / p.z;
+      const [x, y] = mid(e.touches);
+      [p.dx, p.dy] = [x - p.x, y - p.y];
+      m.style.transform = `translate(${p.dx}px, ${p.dy}px) scale(${p.k})`;
     }
     function end() {
       if (!p) return;
-      const { k, z, x, y } = p;
+      const { k, z, x, y, dx, dy, el } = p;
       p = null;
+      delete (el ?? m).dataset.pinch;
+      if (el) {
+        el.style.transform = "";
+        if (Math.abs(k - 1) >= 0.01) resizeNow.current(el.dataset.id, k, true);
+        return;
+      }
       m.style.transform = "";
-      if (Math.abs(k - 1) < 0.01) return;
-      pinchScroll.current = [(m.scrollLeft + x) * k - x, (m.scrollTop + y) * k - y];
-      setZoom(z * k);
+      if (Math.abs(k - 1) < 0.01) return m.scrollBy(-dx, -dy);
+      zoomToNow.current(z * k, x, y, dx, dy);
     }
     m.addEventListener("touchstart", start, { passive: true });
     m.addEventListener("touchmove", move, { passive: false });
@@ -772,10 +882,18 @@ export default function App() {
     const pad = parseFloat(getComputedStyle(m).paddingLeft) * 2;
     return page && (m.clientWidth - pad) / viewport(page, SCALE, rot).width;
   }
+  // the smallest zoom: 50%, or less where the page only fits the width below that
+  function minZoom() {
+    const o = order[current - 1];
+    return Math.min(ZOOMS[0], (o && fitZoom(pages[o.i].page, o.rot)) || ZOOMS[0]);
+  }
+  minZoomNow.current = minZoom;
+  resizeNow.current = resizeAdd;
+  zoomToNow.current = zoomTo;
   function fitWidth() {
     const o = order[current - 1];
     const z = o && fitZoom(pages[o.i].page, o.rot);
-    if (z) setZoom(z);
+    if (z) zoomTo(z);
   }
   const movePage = (from, to) =>
     setOrder((prev) => {
@@ -798,6 +916,7 @@ export default function App() {
   // Cmd/Ctrl+O open, +S download, +F find; Esc leaves the current tool.
   const keys = useRef(null);
   keys.current = (e) => {
+    if (e.target.closest?.("dialog")) return; // the signature pad or plans are open: not the page behind
     const cmd = e.metaKey || e.ctrlKey;
     const k = e.key.toLowerCase();
     // inside a field, undo is the field's own
@@ -844,10 +963,13 @@ export default function App() {
     { id: "highlight", label: "Highlight", icon: "highlight", hint: "Drag over the text to highlight. Click a highlight to delete it." },
     { id: "comment", label: "Comment", icon: "comment", hint: "Click where the note goes, then type it." },
     { id: "copy", label: "Copy area", icon: "copy", hint: "Drag a box around the part of the page to copy." },
-    { id: "paste", label: "Paste", icon: "paste", off: !clip, hint: "Click where the copied area goes. Drag it to move it; select it and press Delete to remove it." },
+    { id: "paste", label: "Paste", icon: "paste", off: !clip, hint: "Click where the copied area goes. Drag it to move it; click it to delete it." },
     { id: "watermark", label: "Watermark", icon: "watermark", hint: "Click a letter of the watermark. Every copy of it, on every page, is removed from the file." },
-    { id: "redact", label: "Redact", icon: "redact", hint: "Drag over anything that must go. It is removed from the file, not just covered. Select a box and press Delete to undo it." },
+    { id: "redact", label: "Redact", icon: "redact", hint: "Drag over anything that must go. It is removed from the file, not just covered. Click a box to undo it." },
   ];
+  // on a touch screen the hints say tap, not click
+  if (matchMedia("(pointer: coarse)").matches)
+    for (const t of TOOLS) t.hint = t.hint.replace(/\bClick\b/g, "Tap").replace(/\bclick\b/g, "tap");
   const tool = TOOLS.find((t) => t.id === mode) ?? TOOLS[0];
 
   return (
@@ -868,7 +990,7 @@ export default function App() {
         else setStatus("That isn't a PDF. Drop a .pdf file to open it.");
       }}
     >
-      <input ref={fileRef} type="file" accept="application/pdf" hidden onChange={(e) => open(e.target.files[0])} />
+      <input ref={fileRef} type="file" accept="application/pdf" hidden onChange={(e) => (open(e.target.files[0]), (e.target.value = ""))} />
       <input
         ref={mergeRef}
         type="file"
@@ -907,10 +1029,12 @@ export default function App() {
       )}
       {signing && (
         <Signature
+          last={lastSig}
           onClose={() => setSigning(false)}
           onDone={(sig) => {
             setSigning(false);
             setStamp(sig);
+            setLastSig(sig);
             setMode("sign");
           }}
         />
@@ -947,7 +1071,12 @@ export default function App() {
           </button>
           {pages.length > 0 && (
             <>
-              <button className="ghost revert" onClick={() => setEdits({})} disabled={!changed.length}>
+              {/* back to the file as opened: every change, one Undo away */}
+              <button
+                className="ghost revert"
+                onClick={() => change(() => ({ ...EMPTY, order: Array.from({ length: baseCount.current }, (_, i) => ({ i, rot: 0 })) }))}
+                disabled={!changes}
+              >
                 Revert all
               </button>
               <button className="ghost icon-only sheet-toggle" onClick={() => setSheet((v) => !v)} aria-label="Find, replace and download options" aria-expanded={sheet}>
@@ -955,13 +1084,13 @@ export default function App() {
               </button>
               <button className="primary" onClick={save} disabled={!canSave} title={`Download (${key("S")})`} aria-label="Download">
                 <Icon name="download" /> <span className="label">Download</span>
-                {changes > 0 && <span className="badge">{changes}</span>}
+                {unsaved && <span className="badge">{changes}</span>}
               </button>
             </>
           )}
         </div>
       </header>
-      {launchFree() && !hasPro() && (
+      {launchFree() && !hasPro() && !launchHidden && (
         <div className="notice launch">
           <span>
             Launch offer: every Pro feature is free until 8 January.{native ? "" : ` Pro is normally from ${PLANS[0].price} a month.`}
@@ -969,12 +1098,20 @@ export default function App() {
           <button className="primary" onClick={() => setPaywall(true)}>
             See Pro plans
           </button>
+          <button
+            className="ghost icon-only"
+            aria-label="Dismiss"
+            onClick={() => (localStorage.setItem(LAUNCH_HIDDEN, "1"), setLaunchHidden(true))}
+          >
+            <Icon name="close" />
+          </button>
         </div>
       )}
 
       {pages.length > 0 && (
         <div className="tools">
-          <div className="seg" role="toolbar" aria-label="Tools">
+          {/* on a phone the tools scroll sideways: a faded edge shows there are more */}
+          <div className="seg" role="toolbar" aria-label="Tools" ref={(el) => el && moreTools(el)} onScroll={(e) => moreTools(e.currentTarget)}>
             {TOOLS.map((t) => (
               <button
                 key={t.label}
@@ -998,7 +1135,7 @@ export default function App() {
             {mode && mode !== "watermark" && <kbd>Esc</kbd>}
           </p>
           <div className="zoom" aria-label="Zoom">
-            <button onClick={() => zoomBy(-1)} disabled={zoom <= ZOOMS[0]} aria-label="Zoom out">
+            <button onClick={() => zoomBy(-1)} disabled={zoom <= minZoom() + 0.001} aria-label="Zoom out">
               <Icon name="minus" />
             </button>
             <span>{`${Math.round(zoom * 100)}%`}</span>
@@ -1010,6 +1147,17 @@ export default function App() {
         </div>
       )}
 
+      {/* a phone has no room for the hint in the toolbar: what the tool does, under it */}
+      {pages.length > 0 && mode && mode !== "watermark" && (
+        <div className={`notice tool-hint${mode === "redact" ? " danger" : ""}`}>
+          <span>
+            <b>{tool.label}:</b> {tool.hint}
+          </span>
+          <button className="primary" onClick={() => setMode(null)}>
+            Done
+          </button>
+        </div>
+      )}
       {pages.length > 0 &&
         (mode === "watermark" ? (
           <div className="notice">
@@ -1018,13 +1166,17 @@ export default function App() {
             <kbd>Esc</kbd>
           </div>
         ) : (
-          mark && skipMark !== docId && (
+          (mark || imageMarked.length > 0) && skipMark !== docId && (
             <div className="notice">
               <Icon name="watermark" />
               <span>
-                Watermark found: <b>“{mark.text}”</b> on {mark.pages} page{mark.pages === 1 ? "" : "s"}
+                {mark ? (
+                  <>Watermark found: <b>“{mark.text}”</b> on {mark.pages} page{mark.pages === 1 ? "" : "s"}</>
+                ) : (
+                  <>Watermark found in the scanned image of {imageMarked.length} page{imageMarked.length === 1 ? "" : "s"}</>
+                )}
               </span>
-              <button className="primary" onClick={() => pickWatermark(mark.pageIndex, mark.x, mark.y)}>
+              <button className="primary" onClick={() => (mark ? pickWatermark(mark.pageIndex, mark.x, mark.y) : removeImageMarks(imageMarked))}>
                 Remove it
               </button>
               <button className="ghost icon-only" onClick={() => setSkipMark(docId)} aria-label="Dismiss">
@@ -1082,7 +1234,7 @@ export default function App() {
               pastes={pastes.filter(own)}
               redactions={redactions.filter(own)}
               onUnredact={(id) => changeRedactions((prev) => prev.filter((b) => b.id !== id))}
-              hidden={covered}
+              hidden={(it) => covered(it) || inMark(it)}
               onArea={(rect) => onArea(o.i, rect)}
               onPoint={(x, y) => onPoint(o.i, x, y)}
               onPlace={(x, y, id) => place(o.i, x, y, id)}
@@ -1242,11 +1394,11 @@ export default function App() {
             {approx.length > 0 && (
               <section>
                 <h3>Fonts to check</h3>
-                <p className="sub">These scanned lines are written in the closest bundled font. Check them after editing.</p>
+                <p className="sub">These lines are written in the closest bundled font. Check them after editing.</p>
                 <ul className="hits">
                   {approx.map((it) => (
                     <li key={it.id}>
-                      <button onClick={() => jump(it.id)} title={`Closest bundled font: ${it.ocr.family}`}>
+                      <button onClick={() => jump(it.id)} title={`Closest bundled font: ${it.ocr?.family ?? redrawn[it.id]}`}>
                         <b>{it.page}</b>
                         <span>{it.str}</span>
                       </button>
@@ -1263,7 +1415,9 @@ export default function App() {
         <footer className="status">
           <span className="msg" role="status">{status}</span>
           <span className="where">Page {current} of {order.length}</span>
-          <span>{changes ? `${changes} change${changes > 1 ? "s" : ""} not downloaded` : "No changes"}</span>
+          <span>
+            {!changes ? "No changes" : unsaved ? `${changes} change${changes > 1 ? "s" : ""} not downloaded` : "All changes downloaded"}
+          </span>
         </footer>
       )}
       {toast && (

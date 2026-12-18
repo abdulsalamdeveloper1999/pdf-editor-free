@@ -50,3 +50,12 @@ test('during the launch offer Pro is free and no free downloads are used', () =>
   assert.equal(launchCode(LAUNCH_ENDS, 'X30'), null);
   Date.now = realNow;
 });
+
+test('allowPro(true) only asks: no free download is used until the real call', () => {
+  store.clear();
+  Date.now = () => LAUNCH_ENDS;
+  for (let i = 0; i < 5; i++) assert.equal(allowPro(true), true);
+  assert.equal(freeLeft(), FREE_DOWNLOADS);
+  assert.equal(allowPro(), true);
+  assert.equal(freeLeft(), FREE_DOWNLOADS - 1);
+});

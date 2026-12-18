@@ -12,3 +12,11 @@ export async function blackenJpeg(bytes, w, h, rects) {
   const blob = await c.convertToBlob({ type: "image/jpeg", quality: 0.92 });
   return new Uint8Array(await blob.arrayBuffer());
 }
+
+// RGBA pixels -> JPEG bytes, for an image cleaned in redact.js.
+export async function rgbaJpeg(rgba, w, h) {
+  const c = new OffscreenCanvas(w, h);
+  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.length), w, h), 0, 0);
+  const blob = await c.convertToBlob({ type: "image/jpeg", quality: 0.92 });
+  return new Uint8Array(await blob.arrayBuffer());
+}

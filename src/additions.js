@@ -40,6 +40,26 @@ export function corners({ x, y, w, h, rot = 0 }) {
   ];
 }
 
+// An image moved fully onto the page box `view` ([x0, y0, x1, y1]): shrunk
+// about its centre if it is bigger, then slid in from whichever edge it is over.
+export function onPage(a, [x0, y0, x1, y1]) {
+  const box = (b) => {
+    const c = corners(b);
+    const xs = c.map((p) => p[0]), ys = c.map((p) => p[1]);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  };
+  let [l, b, r, t] = box(a);
+  const k = Math.min(1, (x1 - x0) / (r - l), (y1 - y0) / (t - b));
+  let { x, y, w, h } = a;
+  if (k < 1) {
+    const [cx, cy] = [(l + r) / 2, (b + t) / 2];
+    [x, y, w, h] = [cx + (x - cx) * k, cy + (y - cy) * k, w * k, h * k];
+    [l, b, r, t] = box({ ...a, x, y, w, h });
+  }
+  const shift = (lo, hi, min, max) => (lo < min ? min - lo : hi > max ? max - hi : 0);
+  return { x: x + shift(l, r, x0, x1), y: y + shift(b, t, y0, y1), w, h };
+}
+
 export async function applyAdditions(bytes, adds, fields, fontBytes) {
   if (!adds.length && !Object.keys(fields).length) return { bytes, failed: [] };
   const doc = await PDFDocument.load(bytes);

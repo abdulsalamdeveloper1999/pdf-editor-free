@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
 import { createCanvas } from '@napi-rs/canvas';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { applyOcrEdits, linesToItems, mergeOcr, needsOcr, ocrMatchBoxes } from './ocr.js';
+import { applyOcrEdits, changedWords, linesToItems, mergeOcr, needsOcr, ocrMatchBoxes } from './ocr.js';
 import { FONTS } from './fonts.js';
 
 // a 2x viewport over a 300x300 page: pixel (x, y) -> PDF (x/2, 300 - y/2)
@@ -116,4 +116,14 @@ test('OCR on a /Rotate 90 page follows the rotation', async () => {
   const [t] = (await (await out.getPage(1)).getTextContent()).items.filter((i) => i.str.trim());
   assert.equal(t.str, 'Total: 50');
   assert.deepEqual(t.transform.slice(0, 4).map(Math.round), [0, 14, -14, 0]);
+});
+
+test('an OCR edit redraws only the words that changed', () => {
+  const box = (left, right) => ({ left, right, bottom: 10, top: 20 });
+  const ocr = { words: [{ text: '*', ...box(0, 4) }, { text: 'with', ...box(10, 30) }, { text: 'DELIVEROO.', ...box(40, 100) }] };
+  assert.deepEqual(changedWords(ocr, '* with DELIVEROO.', '* with JUST EAT.'), {
+    from: 'DELIVEROO.', to: 'JUST EAT.', box: { left: 40, right: 100, bottom: 10, top: 20 },
+  });
+  assert.equal(changedWords(ocr, '* with DELIVEROO.', '* with DELIVEROO. now'), null); // only added: whole line
+  assert.equal(changedWords({}, 'a b', 'a c'), null); // no word boxes
 });
