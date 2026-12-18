@@ -13,6 +13,7 @@
 // usually decoration).
 // Text stored outside pages (bookmarks, metadata...) is scrubbed by
 // scrubStrings when the redaction is by search text.
+import { cleanImageMark } from "./unmark.js";
 import {
   PDFArray,
   PDFDict,
@@ -488,6 +489,36 @@ async function rasterImage(ctx, xo, W, H, px, keep, getDocument) {
   const mask = d.get(PDFName.of("ImageMask"))?.toString() === "true";
   const oneBit = mask || d.lookupMaybe(PDFName.of("BitsPerComponent"), PDFNumber)?.asNumber() === 1;
 
+  const rgba = await renderImage(ctx, xo, W, H, getDocument);
+  for (const r of px)
+    for (let y = r.y0; y < r.y1; y++) rgba.fill(0, (y * W + r.x0) * 4, (y * W + r.x1) * 4);
+  for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+
+  const out = { ...keep };
+  for (const k of ["Decode", "ColorSpace", "BitsPerComponent"]) delete out[k];
+  if (oneBit) {
+    const row = Math.ceil(W / 8);
+    const bits = new Uint8Array(row * H); // 0 = black (and painted, for a mask)
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        if (rgba[i] + rgba[i + 1] + rgba[i + 2] >= 384) bits[y * row + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    if (!mask) Object.assign(out, { ColorSpace: "DeviceGray" });
+    return ctx.flateStream(bits, { ...out, BitsPerComponent: 1 });
+  }
+  return ctx.flateStream(rgbOf(rgba), { ...out, ColorSpace: "DeviceRGB", BitsPerComponent: 8 });
+}
+
+const rgbOf = (rgba) => {
+  const rgb = new Uint8Array((rgba.length / 4) * 3);
+  for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) [rgb[i], rgb[i + 1], rgb[i + 2]] = [rgba[j], rgba[j + 1], rgba[j + 2]];
+  return rgb;
+};
+
+// An image XObject alone, one pixel per sample, as RGBA on white (its SMask
+// and stencil Mask left out).
+async function renderImage(ctx, xo, W, H, getDocument) {
   const mini = await PDFDocument.create();
   const copy = PDFObjectCopier.for(ctx, mini.context).copy(xo);
   copy.dict.delete(PDFName.of("SMask"));
@@ -503,33 +534,57 @@ async function rasterImage(ctx, xo, W, H, px, keep, getDocument) {
     const pg = await pdf.getPage(1);
     const { canvas, context } = pdf.canvasFactory.create(W, H);
     await pg.render({ canvasContext: context, canvas, viewport: pg.getViewport({ scale: 1 }), background: "white" }).promise;
-    context.fillStyle = "#000";
-    for (const r of px) context.fillRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
-    const rgba = context.getImageData(0, 0, W, H).data;
-
-    const out = { ...keep };
-    for (const k of ["Decode", "ColorSpace", "BitsPerComponent"]) delete out[k];
-    if (oneBit) {
-      const row = Math.ceil(W / 8);
-      const bits = new Uint8Array(row * H); // 0 = black (and painted, for a mask)
-      for (let y = 0; y < H; y++)
-        for (let x = 0; x < W; x++) {
-          const i = (y * W + x) * 4;
-          if (rgba[i] + rgba[i + 1] + rgba[i + 2] >= 384) bits[y * row + (x >> 3)] |= 0x80 >> (x & 7);
-        }
-      if (!mask) Object.assign(out, { ColorSpace: "DeviceGray" });
-      return ctx.flateStream(bits, { ...out, BitsPerComponent: 1 });
-    }
-    const rgb = new Uint8Array(W * H * 3);
-    for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
-      rgb[i] = rgba[j];
-      rgb[i + 1] = rgba[j + 1];
-      rgb[i + 2] = rgba[j + 2];
-    }
-    return ctx.flateStream(rgb, { ...out, ColorSpace: "DeviceRGB", BitsPerComponent: 8 });
+    return context.getImageData(0, 0, W, H).data;
   } finally {
     await task.destroy();
   }
+}
+
+/**
+ * Paints a watermark baked into page `pageIndex`'s images out of their pixels
+ * (see unmark.js): a scan, or a page exported as one picture. Images too small
+ * to be a page (logos, stamps) are left alone. Changes `doc` in place; returns
+ * how many images were cleaned. jpeg(rgba, w, h) -> JPEG bytes stores the
+ * result compactly; without it the pixels are stored losslessly.
+ */
+export async function cleanImageMarks(doc, pageIndex, { getDocument, jpeg }) {
+  const ctx = doc.context;
+  const page = doc.getPages()[pageIndex];
+  if (!page) return 0;
+  const images = new Map();
+  const seen = new Set();
+  const visit = (res) => {
+    const xobjs = res?.lookupMaybe?.(PDFName.of("XObject"), PDFDict);
+    if (!xobjs || seen.has(xobjs)) return;
+    seen.add(xobjs);
+    for (const [, ref] of xobjs.entries()) {
+      const xo = ref instanceof PDFRef ? ctx.lookup(ref) : null;
+      if (!(xo instanceof PDFRawStream)) continue;
+      const sub = xo.dict.get(PDFName.of("Subtype"))?.toString();
+      if (sub === "/Image") images.set(ref.toString(), [ref, xo]);
+      else if (sub === "/Form") visit(xo.dict.lookupMaybe(PDFName.of("Resources"), PDFDict));
+    }
+  };
+  visit(page.node.Resources());
+  let cleaned = 0;
+  for (const [ref, xo] of images.values()) {
+    const d = xo.dict;
+    const W = d.lookupMaybe(PDFName.of("Width"), PDFNumber)?.asNumber();
+    const H = d.lookupMaybe(PDFName.of("Height"), PDFNumber)?.asNumber();
+    // ponytail: 500x500 px is "page sized"; lower it if small scans get missed
+    if (!W || !H || W * H < 250000 || d.get(PDFName.of("ImageMask"))?.toString() === "true") continue;
+    const rgba = await renderImage(ctx, xo, W, H, getDocument);
+    if (!cleanImageMark(rgba, W, H)) continue;
+    const keep = {};
+    for (const [k, v] of d.entries()) {
+      const key = k.toString().slice(1);
+      if (!["Length", "Filter", "DecodeParms", "Decode", "ColorSpace", "BitsPerComponent", "Alternates"].includes(key)) keep[key] = v;
+    }
+    const info = { ...keep, ColorSpace: "DeviceRGB", BitsPerComponent: 8 };
+    ctx.assign(ref, jpeg ? ctx.stream(await jpeg(rgba, W, H), { ...info, Filter: "DCTDecode" }) : ctx.flateStream(rgbOf(rgba), info));
+    cleaned++;
+  }
+  return cleaned;
 }
 
 // A form XObject with new content, its other entries kept.
@@ -594,9 +649,7 @@ export async function redact(doc, boxes, { jpeg, getDocument, cover = true } = {
       pageBoxes.forEach((b) => failed.add(b.id));
       continue;
     }
-    const parts = [];
-    for (const s of joined) parts.push(...s, 0x0a);
-    const r = walk(Uint8Array.from(parts), page.node.Resources(), pageBoxes, todo, fontCache);
+    const r = walk(join(joined), page.node.Resources(), pageBoxes, todo, fontCache);
     r.failed.forEach((id) => failed.add(id));
     if (r.bytes) {
       // one stream replaces them all; the old ones are dropped when saved
@@ -693,6 +746,19 @@ export async function redact(doc, boxes, { jpeg, getDocument, cover = true } = {
 // Runs every content stream of a page (and the forms it draws, once each, or
 // once per placement with opts.every, for where each copy lands) through walk
 // with `opts`; gives back the new bytes per stream owner.
+// A page's content streams as one, a newline between each. Not by spreading
+// into push(): a big page's stream overflows the call stack.
+function join(streams) {
+  const out = new Uint8Array(streams.reduce((n, s) => n + s.length + 1, 0));
+  let at = 0;
+  for (const s of streams) {
+    out.set(s, at);
+    out[at + s.length] = 0x0a;
+    at += s.length + 1;
+  }
+  return out;
+}
+
 function eachStream(page, fontCache, opts, boxes = []) {
   const ctx = page.node.context;
   const forms = [];
@@ -700,12 +766,8 @@ function eachStream(page, fontCache, opts, boxes = []) {
   const todo = { add: (ref, xo, sub, local, res, ctm) => sub === "/Form" && forms.push({ ref, xo, res, ctm, up }) };
   const contents = page.node.Contents();
   const list = contents instanceof PDFArray ? contents.asArray() : [page.node.get(PDFName.of("Contents"))];
-  const parts = [];
-  for (const ref of list) {
-    const st = ctx.lookup(ref);
-    if (st instanceof PDFRawStream) parts.push(...decodePDFRawStream(st).decode(), 0x0a);
-  }
-  const out = [{ page, ...walk(Uint8Array.from(parts), page.node.Resources(), boxes, todo, fontCache, opts) }];
+  const joined = join(list.map((ref) => ctx.lookup(ref)).filter((st) => st instanceof PDFRawStream).map((st) => decodePDFRawStream(st).decode()));
+  const out = [{ page, ...walk(joined, page.node.Resources(), boxes, todo, fontCache, opts) }];
   const seen = new Set();
   while (forms.length) {
     const f = forms.shift();

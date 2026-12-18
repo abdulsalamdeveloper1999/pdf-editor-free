@@ -267,7 +267,9 @@ export function widthLookup(fontDict, twoByte) {
     const w = [];
     for (let i = 0; i < widths.size(); i++)
       w.push(widths.lookup(i, PDFNumber)?.asNumber() ?? miss);
-    return (code) => w[code - first] ?? miss;
+    // a 0 advance means the font has no such glyph: subsets list every code
+    // in range, so an unused letter reads 0 and would print on top of the next
+    return (code) => (w[code - first] ?? miss) || null;
   }
 
   if (twoByte) {
@@ -379,6 +381,7 @@ export function buildMap(fontDict) {
       for (const ch of text) {
         const code = fromUni.get(ch);
         if (code === undefined) return null;
+        if (glyphWidth && ch !== " " && glyphWidth(code, ch) == null) return null;
         if (twoByte) out.push((code >> 8) & 0xff, code & 0xff);
         else out.push(code & 0xff);
       }

@@ -271,3 +271,38 @@ test('edits a line whose bullet is WinAnsi 0x7F and keeps its double space', asy
   const stream = Buffer.from(decodePDFRawStream(out.getPages()[0].node.Contents()).decode()).toString('latin1');
   assert.match(stream, /<(7f|95)20204578616d706c6520757365202f204a55535420454154>/i); // bullet, then both spaces kept
 });
+
+test('reports a letter the font subset left out instead of printing it with no width', async () => {
+  // subsets list every code in range; unused letters (here J) have width 0
+  const doc = await docWithText('with DELIVEROO.');
+  const fonts = doc.getPages()[0].node.Resources().lookup(PDFName.of('Font'), PDFDict);
+  const f = fonts.lookup([...fonts.keys()][0], PDFDict);
+  f.set(PDFName.of('FirstChar'), doc.context.obj(32));
+  f.set(PDFName.of('Widths'), doc.context.obj(Array.from({ length: 95 }, (_, i) => (i + 32 === 74 ? 0 : 500))));
+  const { failed } = await applyEdits(doc, [
+    { id: 'j', pageIndex: 0, from: 'with DELIVEROO.', to: 'with JUST EAT.' },
+    { id: 'ok', pageIndex: 0, from: 'with DELIVEROO.', to: 'with DELIVERED.' },
+  ]);
+  assert.deepEqual(failed, ['j']);
+});
+
+test('a letter the subset left out: the run leaves the text and is redrawn in a bundled font', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { writeEdits } = await import('./edits.js');
+  const { FONTS } = await import('./fonts.js');
+  const doc = await docWithText('DELIVEROO.');
+  const fonts = doc.getPages()[0].node.Resources().lookup(PDFName.of('Font'), PDFDict);
+  const f = fonts.lookup([...fonts.keys()][0], PDFDict);
+  f.set(PDFName.of('FirstChar'), doc.context.obj(32));
+  f.set(PDFName.of('Widths'), doc.context.obj(Array.from({ length: 95 }, (_, i) => (i + 32 === 74 ? 0 : 600))));
+  const src = await doc.save();
+  const pdf = await pdfjs.getDocument({ data: src.slice() }).promise;
+  const [it] = (await (await pdf.getPage(1)).getTextContent()).items;
+  const r = await writeEdits(src, [{ id: 'j', pageIndex: 0, from: it.str, to: 'JUST EAT.', transform: it.transform, width: it.width }],
+    async (file) => readFileSync(FONTS.find((x) => x.file === file).src));
+  assert.deepEqual(r.failed, []);
+  assert.ok(r.redrawn.j);
+  const runs = (await runsOf(r.bytes)).map((x) => x.str).join('|');
+  assert.match(runs, /JUST EAT\./);
+  assert.doesNotMatch(runs, /DELIVEROO/); // gone from the text, not just covered
+});

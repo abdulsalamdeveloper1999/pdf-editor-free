@@ -63,37 +63,47 @@ const dilate = (m, w, h) => {
 function overlap(a, b, w, h) {
   const ad = dilate(a, w, h);
   const bd = dilate(b, w, h);
-  let na = 0, nb = 0, hitA = 0, hitB = 0;
+  let na = 0, nb = 0, hitA = 0, hitB = 0, both = 0;
   for (let k = 0; k < a.length; k++) {
     na += a[k];
     nb += b[k];
     hitA += a[k] & bd[k];
     hitB += b[k] & ad[k];
+    both += a[k] & b[k];
   }
   const r = hitA / na;
   const p = hitB / nb;
-  return { score: 2 * p * r / (p + r) || 0, weight: nb / na };
+  // sharp: the same F-score with no slack, which still tells fonts apart on
+  // blurry low-resolution scans where the slack makes every font look alike
+  return { score: 2 * p * r / (p + r) || 0, sharp: (2 * both) / (na + nb) || 0, weight: nb / na };
 }
 
-// Draws `l.text` in font `f` fitted to the line's box; returns the score and
-// where the text sits, in canvas pixels.
+// Draws the line in font `f`, each word fitted to its own box (a line spanning
+// table columns has gaps no single string can fit), and scores it against the
+// scan; returns the score and where the text sits, in canvas pixels.
 function fit(scan, l, f) {
   const { x0, y0, x1, y1 } = l.bbox;
   const w = x1 - x0 + 2 * PAD;
   const h = y1 - y0 + 2 * PAD;
-  const text = l.text.trim();
   const c = ctx2d(w, h);
-  c.font = `100px "${cssName(f)}"`;
-  let m = c.measureText(text);
-  const size = (100 * (x1 - x0)) / (m.actualBoundingBoxLeft + m.actualBoundingBoxRight);
-  c.font = `${size}px "${cssName(f)}"`;
-  m = c.measureText(text);
   const baseline = (l.baseline.y0 + l.baseline.y1) / 2;
-  c.fillText(text, PAD + m.actualBoundingBoxLeft, PAD + baseline - y0);
+  const words = l.words?.length ? l.words : [{ text: l.text, bbox: l.bbox }];
+  const placed = words.map(({ text, bbox }) => {
+    text = text.trim();
+    c.font = `100px "${cssName(f)}"`;
+    const m = c.measureText(text);
+    const size = (100 * (bbox.x1 - bbox.x0)) / (m.actualBoundingBoxLeft + m.actualBoundingBoxRight || 1);
+    const x = bbox.x0 + (m.actualBoundingBoxLeft * size) / 100;
+    c.font = `${size}px "${cssName(f)}"`;
+    c.fillText(text, PAD + x - x0, PAD + baseline - y0);
+    return { size, x, n: text.length };
+  });
+  // the line's size: its words' sizes weighted by length, so "•" and "~" don't decide
+  const n = placed.reduce((a, p) => a + p.n, 0) || 1;
   return {
     font: f,
-    size,
-    x: x0 + m.actualBoundingBoxLeft, // text origin; ink starts at x0
+    size: placed.reduce((a, p) => a + p.size * p.n, 0) / n,
+    x: placed[0].x, // text origin; ink starts at x0
     ...overlap(scan, ink(c), w, h),
   };
 }
@@ -133,7 +143,7 @@ export async function matchFonts(canvas, lines) {
   const fits = (i, fam) =>
     FONTS.filter((f) => f.family === fam).map((f) => fit(scans[i], lines[i], f));
   const pick = (rs) => rs.reduce((a, b) => (stroke(b) < stroke(a) ? b : a));
-  const top = (rs) => rs.reduce((a, b) => (b.score > a.score ? b : a));
+  const top = (rs) => rs.reduce((a, b) => (b.sharp > a.sharp ? b : a));
 
   // Each sampled line votes for its best family; ties go to the higher total.
   // Voting keeps a few odd lines (old-style digits, OCR slips) from deciding.
@@ -150,7 +160,7 @@ export async function matchFonts(canvas, lines) {
     .slice(0, SAMPLE);
   for (const i of sample) {
     const best = families.map((fam) => top(fits(i, fam))); // shape, either weight
-    best.forEach((r) => (tally.get(r.font.family).total += r.score));
+    best.forEach((r) => (tally.get(r.font.family).total += r.sharp));
     tally.get(top(best).font.family).votes += 1;
   }
   const [family] = [...tally].reduce((a, b) =>

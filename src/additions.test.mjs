@@ -119,3 +119,16 @@ test('a password-protected file opens only with its password', async () => {
   const notes = await (await pdf.getPage(1)).getAnnotations();
   assert.equal(notes[0].contentsObj.str, 'note text');
 });
+
+test('onPage keeps an image on the page: slid in from an edge, shrunk if too big', async () => {
+  const { onPage } = await import('./additions.js');
+  const view = [0, 0, 600, 800];
+  assert.deepEqual(onPage({ x: -50, y: 790, w: 100, h: 40, rot: 0 }, view), { x: 0, y: 760, w: 100, h: 40 });
+  assert.deepEqual(onPage({ x: 10, y: 10, w: 100, h: 40, rot: 0 }, view), { x: 10, y: 10, w: 100, h: 40 });
+  const big = onPage({ x: 0, y: 0, w: 1200, h: 100, rot: 0 }, view);
+  assert.equal(big.w, 600);
+  assert.ok(big.x >= 0 && big.x + big.w <= 600 && big.y >= 0);
+  // turned 90°: its width runs up the page
+  const turned = onPage({ x: 590, y: 700, w: 200, h: 50, rot: 90 }, view);
+  assert.ok(turned.y + turned.w <= 800 + 1e-9, JSON.stringify(turned));
+});

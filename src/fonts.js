@@ -13,6 +13,8 @@ const FAMILIES = [
   ["Roboto", G("roboto", "400Regular/Roboto_400Regular.ttf"), G("roboto", "700Bold/Roboto_700Bold.ttf")],
   ["Open Sans", G("open-sans", "400Regular/OpenSans_400Regular.ttf"), G("open-sans", "700Bold/OpenSans_700Bold.ttf")],
   ["Lato", G("lato", "400Regular/Lato_400Regular.ttf"), G("lato", "700Bold/Lato_700Bold.ttf")],
+  // geometric sans (Avenir, Gilroy, Futura look): the others above draw J below the line
+  ["Montserrat", G("montserrat", "400Regular/Montserrat_400Regular.ttf"), G("montserrat", "700Bold/Montserrat_700Bold.ttf")],
   ["Noto Serif", G("noto-serif", "400Regular/NotoSerif_400Regular.ttf"), G("noto-serif", "700Bold/NotoSerif_700Bold.ttf")],
 ];
 

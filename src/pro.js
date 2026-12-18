@@ -52,11 +52,12 @@ export const licence = () => {
 export const hasPro = () => !!licence() || localStorage.getItem(STORE_FLAG) === "1";
 export const freeLeft = () => Math.max(0, FREE_DOWNLOADS - (Number(localStorage.getItem(USED)) || 0));
 
-// May a download that uses Pro features go ahead? Uses up a free one if needed.
-export function allowPro() {
+// May a download that uses Pro features go ahead? Uses up a free one if needed;
+// `check`: only asks, so a download can spend it once the file is really saved.
+export function allowPro(check = false) {
   if (hasPro()) return true;
   if (launchFree()) {
-    localStorage.setItem(LAUNCH_USER, "1");
+    if (!check) localStorage.setItem(LAUNCH_USER, "1");
     return true;
   }
   const left = freeLeft();
@@ -64,6 +65,7 @@ export function allowPro() {
     track("paywall-shown");
     return false;
   }
+  if (check) return true;
   const used = FREE_DOWNLOADS - left + 1;
   localStorage.setItem(USED, String(used));
   track("free-download-used", { n: used });

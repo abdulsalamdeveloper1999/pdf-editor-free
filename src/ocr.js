@@ -24,6 +24,10 @@ export function linesToItems(lines, matches, vp, pageNum, goodMatch) {
       const [left, right, bottom, top] = [Math.min(ax, bx), Math.max(ax, bx), Math.min(ay, by), Math.max(ay, by)];
       const [x, base] = vp.convertToPdfPoint(m.x, (l.baseline.y0 + l.baseline.y1) / 2);
       const size = m.size / vp.scale;
+      const box = ({ x0, y0, x1, y1 }) => {
+        const [p, q] = [vp.convertToPdfPoint(x0, y0), vp.convertToPdfPoint(x1, y1)];
+        return { left: Math.min(p[0], q[0]), right: Math.max(p[0], q[0]), bottom: Math.min(p[1], q[1]), top: Math.max(p[1], q[1]) };
+      };
       return {
         id: `${pageNum}-ocr${i}`,
         page: pageNum,
@@ -36,13 +40,14 @@ export function linesToItems(lines, matches, vp, pageNum, goodMatch) {
           font: m.font.file,
           family: m.font.family + (m.font.bold ? " Bold" : ""),
           approx: m.score < goodMatch,
+          ...(l.words?.length && { words: l.words.map((w) => ({ text: w.text, ...box(w.bbox) })) }),
         },
       };
     });
 }
 
 /**
- * edits: [{ id, pageIndex, to, ocr }] with `ocr` as built by linesToItems;
+ * edits: [{ id, pageIndex, from, to, ocr }] with `ocr` as built by linesToItems;
  * fontBytes(file) resolves to that font's TTF bytes.
  * Returns { bytes, failed: [id] }; failed lists text the font has no glyph for.
  */
@@ -52,31 +57,72 @@ export async function applyOcrEdits(bytes, edits, fontBytes) {
   doc.registerFontkit(fontkit);
   const fonts = new Map(); // file -> { font, glyphs }, one embed per font
   const failed = [];
-  for (const { id, pageIndex, to, ocr } of edits) {
+  for (const { id, pageIndex, from, to, ocr } of edits) {
     if (!fonts.has(ocr.font)) {
       // whole font: pdf-lib's subsetter writes fonts pdf.js can't load
       const font = await doc.embedFont(await fontBytes(ocr.font));
       fonts.set(ocr.font, { font, glyphs: new Set(font.getCharacterSet()) });
     }
     const { font, glyphs } = fonts.get(ocr.font);
-    if ([...to].some((ch) => ch.trim() && !glyphs.has(ch.codePointAt(0)))) {
+    const page = doc.getPage(pageIndex);
+    const [dx, dy] = ocr.dir ?? [1, 0];
+    const part = changedWords(ocr, from, to);
+    let { x, base, size, left, right, bottom, top } = ocr;
+    let text = to;
+    if (part) {
+      // only the changed words are covered and redrawn: the rest of the line
+      // keeps the scan's own pixels, so its font, bullets and background stay
+      ({ left, right, bottom, top } = part.box);
+      const along = [[left, bottom], [left, top], [right, bottom], [right, top]].map(([cx, cy]) => (cx - ocr.x) * dx + (cy - ocr.base) * dy);
+      const [t0, t1] = [Math.min(...along), Math.max(...along)];
+      [x, base] = [ocr.x + dx * t0, ocr.base + dy * t0];
+      // sized to the old words' width: a word set bigger than its line stays bigger
+      // ponytail: 0.6-1.8x of the line size guards a bad OCR box; widen if real scans need it
+      const k = (t1 - t0) / font.widthOfTextAtSize(part.from, ocr.size);
+      size = ocr.size * Math.min(1.8, Math.max(0.6, k || 1));
+      text = part.to;
+    }
+    if ([...text].some((ch) => ch.trim() && !glyphs.has(ch.codePointAt(0)))) {
       failed.push(id);
       continue;
     }
-    const page = doc.getPage(pageIndex);
-    const width = font.widthOfTextAtSize(to, ocr.size);
-    // cover the old line and wherever the new one ends, along the line
-    const [dx, dy] = ocr.dir ?? [1, 0];
-    const [ex, ey] = [ocr.x + dx * width, ocr.base + dy * width];
-    const [l, r] = [Math.min(ocr.left, ex), Math.max(ocr.right, ex)];
-    const [b, t] = [Math.min(ocr.bottom, ey), Math.max(ocr.top, ey)];
-    page.drawRectangle({ x: l - 1, y: b - 1, width: r - l + 2, height: t - b + 2, color: rgb(1, 1, 1) });
-    page.drawText(to, {
-      x: ocr.x, y: ocr.base, size: ocr.size, font, color: rgb(0, 0, 0),
+    const width = font.widthOfTextAtSize(text, size);
+    // cover the old text and wherever the new one ends, along the line
+    const [ex, ey] = [x + dx * width, base + dy * width];
+    const [l, r] = [Math.min(left, ex), Math.max(right, ex)];
+    const [b, t] = [Math.min(bottom, ey), Math.max(top, ey)];
+    // no box for a run taken out of the text layer: its background is intact
+    if (left != null) page.drawRectangle({ x: l - 1, y: b - 1, width: r - l + 2, height: t - b + 2, color: rgb(1, 1, 1) });
+    if (text) page.drawText(text, {
+      x, y: base, size, font, color: rgb(0, 0, 0),
       rotate: degrees((Math.atan2(dy, dx) * 180) / Math.PI),
     });
   }
   return { bytes: await savePdf(doc), failed };
+}
+
+// The words of an OCR line that an edit from `from` to `to` changes, with the
+// box they cover, or null when the whole line should be redrawn (no word boxes,
+// OCR words that don't spell `from`, or words only added).
+export function changedWords(ocr, from, to) {
+  const a = from?.trim().split(/\s+/) ?? [];
+  const b = to.trim() ? to.trim().split(/\s+/) : [];
+  const w = ocr.words;
+  if (!w || w.map((x) => x.text).join(" ") !== a.join(" ")) return null;
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a.at(-1 - s) === b.at(-1 - s)) s++;
+  if (p + s === a.length) return null; // ponytail: pure insertion redraws the line
+  const hit = w.slice(p, a.length - s);
+  return {
+    from: a.slice(p, a.length - s).join(" "),
+    to: b.slice(p, b.length - s).join(" "),
+    box: {
+      left: Math.min(...hit.map((h) => h.left)), right: Math.max(...hit.map((h) => h.right)),
+      bottom: Math.min(...hit.map((h) => h.bottom)), top: Math.max(...hit.map((h) => h.top)),
+    },
+  };
 }
 
 // Boxes over each match of `find` in an OCR line, in PDF units. The scan has no

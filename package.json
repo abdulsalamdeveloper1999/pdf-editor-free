@@ -103,6 +103,7 @@
     "@capacitor/filesystem": "^9.0.0",
     "@capacitor/ios": "^9.1.0",
     "@capacitor/share": "^9.0.2",
-    "@capgo/native-purchases": "^9.0.0"
+    "@capgo/native-purchases": "^9.0.0",
+    "@expo-google-fonts/montserrat": "^0.4.2"
   }
 }

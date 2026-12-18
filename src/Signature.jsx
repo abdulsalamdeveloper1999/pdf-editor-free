@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 // Draw or type a signature; it comes back as a trimmed transparent PNG.
 const SCRIPT = "DancingScript_400Regular.ttf"; // served at /fonts (vite.config.js)
@@ -28,7 +28,7 @@ async function trimmed(canvas) {
   return { bytes: new Uint8Array(await blob.arrayBuffer()), ratio: out.height / out.width };
 }
 
-export default function Signature({ onDone, onClose }) {
+export default function Signature({ last: previous, onDone, onClose }) {
   const dlg = useRef(null);
   const pad = useRef(null);
   const last = useRef(null);
@@ -47,16 +47,17 @@ export default function Signature({ onDone, onClose }) {
     const r = c.getBoundingClientRect();
     return [((e.clientX - r.left) * c.width) / r.width, ((e.clientY - r.top) * c.height) / r.height];
   };
+  // one finger draws: a second one (or a palm) is ignored, not joined to it by a line
   const stroke = (e) => {
-    if (!last.current) return;
+    if (last.current?.id !== e.pointerId) return;
     const ctx = pad.current.getContext("2d");
     const p = at(e);
     Object.assign(ctx, { lineWidth: 7, lineCap: "round", lineJoin: "round", strokeStyle: INK });
     ctx.beginPath();
-    ctx.moveTo(...last.current);
+    ctx.moveTo(...last.current.p);
     ctx.lineTo(...p);
     ctx.stroke();
-    last.current = p;
+    last.current = { id: e.pointerId, p };
     setInked(true);
   };
   const clear = () => {
@@ -81,31 +82,42 @@ export default function Signature({ onDone, onClose }) {
   }
 
   const ready = tab === "draw" ? inked : name.trim();
+  const lastUrl = useMemo(() => previous && URL.createObjectURL(new Blob([previous.bytes], { type: "image/png" })), [previous]);
+  useEffect(() => () => lastUrl && URL.revokeObjectURL(lastUrl), [lastUrl]);
   return (
     <dialog ref={dlg} className="sign" onClose={onClose}>
       <h2>Add your signature</h2>
+      {previous && (
+        <button className="last-sig" onClick={() => onDone(previous)}>
+          <img src={lastUrl} alt="" />
+          Use last signature
+        </button>
+      )}
       <div className="seg" role="tablist">
         {["draw", "type"].map((t) => (
-          <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => (setTab(t), setInked(false))}>
+          <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
             {t === "draw" ? "Draw" : "Type"}
           </button>
         ))}
       </div>
-      {tab === "draw" ? (
-        <canvas
+      {/* the pad stays mounted on the Type tab, so going back keeps the drawing */}
+      <canvas
           ref={pad}
           className="pad"
           width={1200}
           height={400}
           aria-label="Draw your signature here"
+          hidden={tab !== "draw"}
           onPointerDown={(e) => {
+            if (last.current) return;
             e.currentTarget.setPointerCapture(e.pointerId);
-            last.current = at(e);
+            last.current = { id: e.pointerId, p: at(e) };
           }}
           onPointerMove={stroke}
-          onPointerUp={() => (last.current = null)}
+          onPointerUp={(e) => last.current?.id === e.pointerId && (last.current = null)}
+          onPointerCancel={(e) => last.current?.id === e.pointerId && (last.current = null)}
         />
-      ) : (
+      {tab === "type" && (
         <input
           className="typed"
           autoFocus

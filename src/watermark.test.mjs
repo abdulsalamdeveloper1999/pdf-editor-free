@@ -112,3 +112,16 @@ test('findWatermark ignores chart labels (all different) and a slightly tilted s
   const items = (await (await (await pdfjs.getDocument({ data: new Uint8Array(await doc.save()) }).promise).getPage(1)).getTextContent()).items.map((i) => ({ ...i, page: 1 }));
   assert.equal(findWatermark(items), null);
 });
+
+test('removes a watermark from a page whose content stream is very large', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([400, 400]);
+  for (let i = 0; i < 6000; i++) page.drawRectangle({ x: i % 400, y: 0, width: 1, height: 1, color: grayscale(0.99) }); // ~400 KB of drawing
+  for (const [x, y] of [[40, 60], [200, 60], [40, 220]]) page.drawText('Mr Test', { x, y, size: 20, font, rotate: degrees(30) });
+  page.drawText('Body', { x: 40, y: 360, size: 12, font });
+  const saved = await PDFDocument.load(await doc.save());
+  const a = Math.PI / 6;
+  assert.equal(removeWatermark(saved, 0, 40 + 8 * Math.cos(a), 60 + 8 * Math.sin(a) + 4), 3);
+  assert.deepEqual(await words(await savePdf(saved), 1), ['Body']);
+});

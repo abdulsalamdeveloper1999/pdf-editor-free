@@ -1,0 +1,28 @@
+# Repro for the J bug: open arialletter.pdf from iCloud, change DELIVEROO. to JUST EAT., screenshot.
+appId: com.pdfowner.app
+---
+- launchApp:
+    stopApp: true
+- extendedWaitUntil:
+    visible: "Choose PDF.*"
+    timeout: 20000
+- runFlow:
+    when:
+      visible: "Discard"
+    commands:
+      - tapOn: "Discard"
+- tapOn: "Choose PDF.*"
+- tapOn: "Search"
+- inputText: "arialletter"
+- waitForAnimationToEnd
+- tapOn:
+    point: "18%,36%"
+- extendedWaitUntil:
+    visible: ".*DELIVEROO.*"
+    timeout: 60000
+- tapOn: ".*DELIVEROO.*"
+- eraseText: 80
+- inputText: "Business use only while working with JUST EAT."
+- hideKeyboard
+- waitForAnimationToEnd
+- takeScreenshot: jbug

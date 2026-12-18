@@ -1,6 +1,8 @@
 import { PDFDocument } from "pdf-lib";
 import { applyEdits } from "./rewrite.js";
+import fontkit from "@pdf-lib/fontkit";
 import { applyOcrEdits, ink } from "./ocr.js";
+import { FONTS } from "./fonts.js";
 
 // Shared by the editor and the batch: how a page's text is read, and how an
 // edit to one run is described to the rewrite engine.
@@ -61,6 +63,8 @@ export function editFor(it, page, to) {
     from: it.str,
     to,
     ocr: it.ocr,
+    transform: it.transform,
+    width: it.width,
     // the column rules below measure along x: rotated text just grows along
     // its own line instead of being squeezed against the wrong edge
     // ponytail: no fitting for rotated runs; measure along the run's direction if they crowd
@@ -78,12 +82,43 @@ export function editFor(it, page, to) {
   };
 }
 
+// The bundled font that sets `text` closest to `width` points at `size`.
+// ponytail: width only, so a serif and a sans of the same width tie; read the file's font name if they get mixed up
+const parsed = new Map(); // file -> fontkit font
+async function closestFont(text, width, size, fontBytes) {
+  let best = null;
+  let gap = Infinity;
+  for (const f of FONTS) {
+    if (!parsed.has(f.file)) parsed.set(f.file, fontkit.create(new Uint8Array(await fontBytes(f.file))));
+    const k = parsed.get(f.file);
+    const d = Math.abs((k.layout(text).advanceWidth / k.unitsPerEm) * size - width);
+    if (d < gap) [best, gap] = [f, d];
+  }
+  return best;
+}
+
 // Writes a list of editFor() edits into `bytes`: runs in the file's own text
 // are rewritten in place, OCR lines (scanned pages) are drawn over in their
-// matched font. fontBytes(file) is only needed when there are OCR edits.
-// Returns { bytes, failed: [id], placed }.
+// matched font. A run whose font lacks a typed letter (a subset with no J)
+// leaves the text layer and is drawn in the closest bundled font instead.
+// fontBytes(file) is needed for OCR edits and that fallback.
+// Returns { bytes, failed: [id], placed, redrawn: { id: family } }.
 export async function writeEdits(bytes, list, fontBytes) {
-  const r = await applyEdits(await PDFDocument.load(bytes.slice()), list.filter((e) => !e.ocr));
-  const o = await applyOcrEdits(r.bytes, list.filter((e) => e.ocr), fontBytes);
-  return { bytes: o.bytes, failed: [...r.failed, ...o.failed], placed: r.placed };
+  const text = list.filter((e) => !e.ocr);
+  const r = await applyEdits(await PDFDocument.load(bytes.slice()), text);
+  const lack = fontBytes ? text.filter((e) => r.failed.includes(e.id) && e.transform) : [];
+  const cut = lack.length
+    ? await applyEdits(await PDFDocument.load(r.bytes), lack.map((e) => ({ ...e, to: "", geom: null })))
+    : { bytes: r.bytes, failed: [] };
+  const redraw = [];
+  for (const e of lack.filter((e) => !cut.failed.includes(e.id))) {
+    const [a, b, c, d, x, base] = e.transform;
+    const n = Math.hypot(a, b) || 1;
+    const size = Math.hypot(c, d) || 1;
+    const f = await closestFont(e.from, e.width, size, fontBytes);
+    redraw.push({ id: e.id, pageIndex: e.pageIndex, from: null, to: e.to, ocr: { font: f.file, family: f.family + (f.bold ? " Bold" : ""), x, base, size, dir: [a / n, b / n] } });
+  }
+  const o = await applyOcrEdits(cut.bytes, [...list.filter((e) => e.ocr), ...redraw], fontBytes);
+  const redrawn = Object.fromEntries(redraw.filter((e) => !o.failed.includes(e.id)).map((e) => [e.id, e.ocr.family]));
+  return { bytes: o.bytes, failed: [...r.failed.filter((id) => !(id in redrawn)), ...o.failed], placed: r.placed, redrawn };
 }

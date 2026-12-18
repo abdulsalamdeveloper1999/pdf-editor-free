@@ -92,6 +92,7 @@ button.icon-only { width: 32px; padding: 0; }
 .notice, .toast { background: #0b7a75; color: #fff; } /* brand teal in both themes, so it catches the eye */
 .notice { display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-weight: 500; }
 .notice > span { flex: 1; min-width: 0; }
+.notice.tool-hint { display: none; } /* phones only: wider screens have the hint in the toolbar */
 .notice button, .toast button { color: inherit; background: none; border-color: transparent; }
 .notice button.primary, .toast button { background: #fff; border-color: #fff; color: #0b7a75; font-weight: 600; }
 .toast {
@@ -209,6 +210,8 @@ main {
 
 /* copy / paste / redact regions */
 .pick { position: absolute; inset: 0; z-index: 5; cursor: crosshair; }
+/* one finger draws the box; two fingers scroll and zoom (App.jsx) */
+.pick.box { touch-action: none; }
 .sel { position: absolute; border: 1.5px dashed #0b7a75; background: rgb(11 122 117 / .08); }
 .sel.hl { border-color: #d4a000; background: rgb(255 214 64 / .35); }
 
@@ -230,11 +233,15 @@ main {
   position: absolute; right: -6px; bottom: -6px; width: 12px; height: 12px; border-radius: 3px; cursor: nwse-resize;
   background: #0b7a75; border: 2px solid #fff; touch-action: none;
 }
+/* a finger-sized target around the small corner */
+.grip::after { content: ""; position: absolute; inset: -16px; }
+.add .ghost { width: 100%; height: 100%; display: block; opacity: 0.85; pointer-events: none; }
 .bar {
   position: absolute; z-index: 8; display: flex; align-items: center; gap: 6px; padding: 5px; border-radius: 8px;
   translate: 0 calc(-100% - 8px); background: var(--chrome); color: var(--ink); box-shadow: var(--shadow); white-space: nowrap;
 }
 .bar.below { translate: 0 0; flex-direction: column; align-items: stretch; }
+.bar.under { translate: 0 0; }
 .bar label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .bar input[type=number] { width: 56px; height: 28px; padding: 0 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--sunk); }
 .bar input[type=color] { width: 32px; height: 28px; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: none; }
@@ -260,6 +267,8 @@ dialog.sign:not([open]), dialog.paywall:not([open]) { display: none; }
 dialog.sign::backdrop, dialog.paywall::backdrop { background: rgb(0 0 0 / .35); }
 dialog.sign h2, dialog.paywall h2 { font-size: 16px; font-weight: 600; }
 dialog.sign .seg { align-self: flex-start; }
+.last-sig { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; justify-content: flex-start; }
+.last-sig img { height: 40px; max-width: 50%; object-fit: contain; background: #fff; border-radius: 4px; }
 .pad { width: 100%; aspect-ratio: 3; background: #fff; border: 1px dashed var(--line); border-radius: 8px; touch-action: none; cursor: crosshair; }
 .typed { height: 90px; padding: 0 16px; font-size: 44px; border: 1px dashed var(--line); border-radius: 8px; background: #fff; color: #111; outline: 0; }
 .row.end { justify-content: flex-end; }
@@ -287,9 +296,9 @@ button.plan { height: auto; background: none; font: inherit; }
 @media (max-width: 520px) { .plans { grid-template-columns: 1fr; } }
 .row.end button { flex: none; }
 .pasted { position: absolute; z-index: 3; outline: 1px dashed rgb(11 122 117 / .6); cursor: move; touch-action: none; }
-.pasted:focus { outline: 2px solid #0b7a75; }
+.pasted:focus, .pasted.selected { outline: 2px solid #0b7a75; }
 .redact { position: absolute; z-index: 4; background: #000; }
-.redact:focus { outline: 2px solid #0b7a75; outline-offset: 1px; }
+.redact:focus, .redact.selected { outline: 2px solid #0b7a75; outline-offset: 1px; }
 .redact.failed { outline: 2px solid #dc2626; background: rgb(0 0 0 / .6); }
 
 @media (max-width: 1360px) {
@@ -318,6 +327,11 @@ button.plan { height: auto; background: none; font: inherit; }
   .tools { gap: 8px; padding: 0 8px; height: 50px; }
   .tools .seg { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .tools .seg button { flex-shrink: 0; }
+  .tools .seg.more-right { mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); }
+  .tools .seg.more-left { mask-image: linear-gradient(to left, #000 calc(100% - 36px), transparent); }
+  .tools .seg.more-left.more-right { mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 36px), transparent); }
+  .notice.tool-hint { display: flex; padding: 6px 8px 6px 12px; font-size: 13px; font-weight: 400; }
+  .notice.tool-hint.danger { background: #000; }
   .zoom { flex-shrink: 0; }
   .seg .label, .zoom .fit { display: none; }
   .zoom span { width: 40px; font-size: 13px; }
@@ -356,6 +370,16 @@ button.plan { height: auto; background: none; font: inherit; }
     order: 0; width: 120px; flex-direction: column; align-items: safe center; overflow-x: hidden; overflow-y: auto;
     border-top: 0; border-right: 1px solid var(--line);
   }
+}
+/* touch screens: buttons a finger can hit (Apple asks for 44pt; the toolbar is tight, so ~40) */
+@media (pointer: coarse) {
+  .seg button { height: 38px; }
+  .seg button { min-width: 40px; }
+  .tools { height: 54px; }
+  .zoom button:not(.fit) { width: 40px; height: 40px; }
+  button.icon-only { min-width: 40px; min-height: 40px; }
+  .page-tools button { width: 32px; height: 32px; }
+  .bar button, .bar input[type=number], .bar input[type=color] { height: 36px; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; }

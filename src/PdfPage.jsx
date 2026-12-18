@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnnotationMode, Util } from "pdfjs-dist";
 import { countMatches } from "./text";
 import { NOTE, corners } from "./additions";
@@ -27,19 +27,31 @@ function screenBox(vp, pts) {
 // Form fields are left off when `forms` is set: inputs are drawn over them.
 function usePageCanvas(ref, page, vp, forms) {
   useEffect(() => {
-    const canvas = ref.current;
-    const dpr = window.devicePixelRatio || 1;
+    const shown = ref.current;
+    // iOS won't make a canvas over ~16.7M pixels (it stays blank): zoomed in,
+    // the page is drawn a little less sharp instead
+    const dpr = Math.min(window.devicePixelRatio || 1, Math.sqrt(16e6 / (vp.width * vp.height)));
+    // the old picture stretches to the new size until the new one is drawn:
+    // resizing a canvas blanks it, which flashed white on every zoom
+    shown.style.width = `${vp.width}px`;
+    shown.style.height = `${vp.height}px`;
+    const canvas = document.createElement("canvas");
     canvas.width = Math.floor(vp.width * dpr);
     canvas.height = Math.floor(vp.height * dpr);
-    canvas.style.width = `${vp.width}px`;
-    canvas.style.height = `${vp.height}px`;
     const task = page.render({
       canvas,
       viewport: vp,
       transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0],
       annotationMode: forms ? AnnotationMode.ENABLE_FORMS : AnnotationMode.ENABLE,
     });
-    task.promise.catch(() => {}); // cancelled on unmount / StrictMode re-run
+    task.promise
+      .then(() => {
+        shown.width = canvas.width;
+        shown.height = canvas.height;
+        shown.getContext("2d").drawImage(canvas, 0, 0);
+      })
+      .catch(() => {}) // cancelled on unmount / StrictMode re-run
+      .finally(() => (canvas.width = canvas.height = 0)); // iOS caps total canvas memory
     return () => task.cancel();
   }, [ref, page, vp, forms]);
 }
@@ -90,6 +102,8 @@ const Glyph = ({ d }) => (
   </svg>
 );
 
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
 // The PDF-space transform of an added text: size, turned by its rotation.
 const textTransform = (a) => {
   const r = ((a.rot ?? 0) * Math.PI) / 180;
@@ -99,31 +113,61 @@ const textTransform = (a) => {
 // Something the user added: drag to move, click to select (text: to edit).
 function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, onRemove }) {
   const ref = useRef(null);
-  const [off, setOff] = useState(null); // { sx, sy, dx, dy, resize } while dragging
-  const down = (resize) => (e) => {
+  const [off, setOff] = useState(null); // { id, sx, sy, dx, dy, resize } while dragging
+  // one finger drags; a second one means a pinch (App resizes or zooms), so the drag is dropped
+  const down = (e) => {
     if (a.kind === "text" && document.activeElement === ref.current) return; // editing: the caret moves
     e.preventDefault();
     e.stopPropagation();
+    if (off) return setOff(null);
     e.currentTarget.setPointerCapture(e.pointerId);
-    setOff({ sx: e.clientX, sy: e.clientY, dx: 0, dy: 0, resize });
+    const resize = !!e.target.closest(".grip");
+    setOff({ id: e.pointerId, sx: e.clientX, sy: e.clientY, dx: 0, dy: 0, resize });
   };
-  const move = (e) => off && setOff({ ...off, dx: e.clientX - off.sx, dy: e.clientY - off.sy });
+  const mine = (e) => off && off.id === e.pointerId;
+  const move = (e) => {
+    if (!mine(e)) return;
+    // a pinch started (App): it resizes this, or zooms the page; either way no drag
+    if (e.currentTarget.closest("[data-pinch]")) return setOff(null);
+    setOff({ ...off, dx: e.clientX - off.sx, dy: e.clientY - off.sy });
+  };
+  const cancel = (e) => mine(e) && setOff(null);
   const up = (e) => {
-    if (!off) return;
+    if (!mine(e)) return;
     // the end point comes from this event: the last move may not have rendered
     const [dx, dy] = [e.clientX - off.sx, e.clientY - off.sy];
     setOff(null);
-    if (Math.abs(dx) + Math.abs(dy) > 3) off.resize ? onResize(dx) : onMove(dx, dy);
+    if (Math.abs(dx) + Math.abs(dy) > 3) off.resize ? onResize(scaleOf(dx, dy)) : onMove(...keep(dx, dy));
     else {
       onSelect();
       if (a.kind === "text") ref.current.focus();
     }
   };
-  const drag = { onPointerDown: down(false), onPointerMove: move, onPointerUp: up };
-  const shift = off && !off.resize ? `translate(${off.dx}px, ${off.dy}px)` : "";
+  const drag = { onPointerDown: down, onPointerMove: move, onPointerUp: up, onPointerCancel: cancel, onLostPointerCapture: cancel };
   const remove = (e) => {
     if (e.key === "Delete" || e.key === "Backspace") onRemove();
   };
+  const pts =
+    a.kind === "image"
+      ? corners(a)
+      : a.kind === "highlight"
+        ? [[a.left, a.bottom], [a.right, a.top]]
+        : a.kind === "comment"
+          ? [[a.x, a.y], [a.x + NOTE, a.y - NOTE]]
+          : null;
+  const b = pts && screenBox(vp, pts);
+  // an image stays on its page: the drag stops at the edge (App clamps the drop the same way)
+  const keep = (dx, dy) =>
+    a.kind === "image"
+      ? [clamp(dx, -b.left, vp.width - b.left - b.width), clamp(dy, -b.top, vp.height - b.top - b.height)]
+      : [dx, dy];
+  // the corner grip scales by whichever way the finger went further, no larger than the page
+  const scaleOf = (dx, dy) => {
+    const k = Math.abs(dx) >= Math.abs(dy) ? (b.width + dx) / b.width : (b.height + dy) / b.height;
+    return clamp(k, 8 / b.width, Math.min((vp.width - b.left) / b.width, (vp.height - b.top) / b.height));
+  };
+  const url = useMemo(() => a.bytes && URL.createObjectURL(new Blob([a.bytes])), [a.bytes]);
+  useEffect(() => () => url && URL.revokeObjectURL(url), [url]);
   const cls = `add ${a.kind}${selected ? " selected" : ""}${failed ? " failed" : ""}`;
 
   if (a.kind === "text") {
@@ -141,7 +185,7 @@ function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, 
           style={{
             left: p.left,
             top: p.top,
-            transform: `${shift} rotate(${p.angle}rad)`,
+            transform: `${off ? `translate(${off.dx}px, ${off.dy}px) ` : ""}rotate(${p.angle}rad)`,
             fontSize: p.size,
             lineHeight: `${p.size}px`,
             "--add-ink": a.color,
@@ -161,7 +205,7 @@ function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, 
           {a.text}
         </span>
         {selected && (
-          <Bar at={{ left: p.left, top: p.top }}>
+          <Bar at={{ left: p.left, top: p.top, bottom: p.top + p.size }}>
             <label>
               Size
               <input
@@ -179,30 +223,25 @@ function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, 
     );
   }
 
-  const pts =
-    a.kind === "image"
-      ? corners(a)
-      : a.kind === "highlight"
-        ? [[a.left, a.bottom], [a.right, a.top]]
-        : [[a.x, a.y], [a.x + NOTE, a.y - NOTE]];
-  const b = screenBox(vp, pts);
-  const grow = off?.resize ? Math.max(8, b.width + off.dx) / b.width : 1;
+  const grow = off?.resize ? scaleOf(off.dx, off.dy) : 1;
+  const [mx, my] = off && !off.resize ? keep(off.dx, off.dy) : [0, 0];
   return (
     <>
       <div
         className={cls}
         tabIndex={0}
+        data-id={a.id}
         {...drag}
         onKeyDown={remove}
         aria-label={a.kind === "comment" ? `Comment: ${a.text}` : a.kind}
-        style={{ left: b.left, top: b.top, width: b.width * grow, height: b.height * grow, transform: shift || undefined }}
+        style={{ left: b.left + mx, top: b.top + my, width: b.width * grow, height: b.height * grow }}
       >
-        {a.kind === "image" && selected && (
-          <span className="grip" onPointerDown={down(true)} onPointerMove={move} onPointerUp={up} aria-hidden="true" />
-        )}
+        {/* the picture itself moves with the finger, not just an outline */}
+        {a.kind === "image" && off && <img className="ghost" src={url} alt="" draggable={false} />}
+        {a.kind === "image" && selected && <span className="grip" aria-hidden="true" />}
       </div>
       {selected && (
-        <Bar at={{ left: b.left, top: a.kind === "comment" ? b.top + b.height + 6 : b.top }} below={a.kind === "comment"}>
+        <Bar at={{ left: b.left, top: a.kind === "comment" ? b.top + b.height + 6 : b.top, bottom: b.top + b.height }} below={a.kind === "comment"}>
           {a.kind === "comment" && <Note text={a.text} onDone={(text) => (text.trim() ? onChange({ text }) : onRemove())} />}
           <button onClick={onRemove}>Delete</button>
         </Bar>
@@ -211,12 +250,28 @@ function Added({ a, vp, failed, selected, onSelect, onMove, onResize, onChange, 
   );
 }
 
-// The little toolbar above a selected addition.
-const Bar = ({ at, below, children }) => (
-  <div className={`bar${below ? " below" : ""}`} style={{ left: at.left, top: at.top }} onPointerDown={(e) => e.stopPropagation()}>
-    {children}
-  </div>
-);
+// The little toolbar above a selected addition. `at.bottom`: the item's lower
+// edge, where it goes instead when there is no room above (the top of a page).
+// It is kept inside the page left and right.
+function Bar({ at, below, children }) {
+  const ref = useRef(null);
+  const under = !below && at.bottom != null && at.top < 48;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const room = el.parentElement.clientWidth - el.offsetWidth - 4;
+    el.style.left = `${Math.max(4, Math.min(at.left, room))}px`;
+  });
+  return (
+    <div
+      ref={ref}
+      className={`bar${below ? " below" : ""}${under ? " under" : ""}`}
+      style={{ left: at.left, top: under ? at.bottom + 8 : at.top }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      {children}
+    </div>
+  );
+}
 
 const Note = ({ text, onDone }) => (
   <textarea
@@ -341,9 +396,11 @@ export default function PdfPage({
                   e.currentTarget.blur();
                 }
               }}
-              onBlur={(e) =>
-                onEdit(it.id, e.currentTarget.textContent.replace(/ /g, " "))
-              }
+              onBlur={(e) => {
+                // tapped in and out without typing: no change, no undo step
+                const text = e.currentTarget.textContent.replace(/ /g, " ");
+                if (text !== val) onEdit(it.id, text);
+              }}
             >
               {val}
             </span>
@@ -361,32 +418,43 @@ export default function PdfPage({
         const b = screenBox(vp, [[q.x, q.y], [q.x + w, q.y + h]]);
         const off = drag?.id === q.id ? drag : { dx: 0, dy: 0 };
         return (
+          <Fragment key={q.id}>
           <div
-            key={q.id}
-            className="pasted"
+            className={`pasted${selected === q.id ? " selected" : ""}`}
             tabIndex={0}
             style={{ left: b.left + off.dx, top: b.top + off.dy, width: b.width, height: b.height }}
             onKeyDown={(e) => {
               if (e.key === "Delete" || e.key === "Backspace") onRemove(q.id);
             }}
             onPointerDown={(e) => {
+              if (drag) return setDrag(null); // a second finger: a pinch, not a drag
               e.currentTarget.setPointerCapture(e.pointerId);
-              setDrag({ id: q.id, sx: e.clientX, sy: e.clientY, dx: 0, dy: 0 });
+              setDrag({ id: q.id, pointer: e.pointerId, sx: e.clientX, sy: e.clientY, dx: 0, dy: 0 });
             }}
             onPointerMove={(e) =>
-              drag?.id === q.id &&
-              setDrag({ ...drag, dx: e.clientX - drag.sx, dy: e.clientY - drag.sy })
+              drag?.pointer === e.pointerId &&
+              setDrag(e.currentTarget.closest("[data-pinch]") ? null : { ...drag, dx: e.clientX - drag.sx, dy: e.clientY - drag.sy })
             }
+            onPointerCancel={(e) => drag?.pointer === e.pointerId && setDrag(null)}
+            onLostPointerCapture={(e) => drag?.pointer === e.pointerId && setDrag(null)}
             onPointerUp={(e) => {
               // read the end point from this event: the last move may not
               // have rendered yet
-              if (drag?.id !== q.id) return;
+              if (drag?.id !== q.id || drag.pointer !== e.pointerId) return;
               setDrag(null);
               const dx = e.clientX - drag.sx;
               const dy = e.clientY - drag.sy;
-              if (dx || dy) onPlace(b.left + b.width / 2 + dx, b.top + b.height / 2 + dy, q.id);
+              // a tap selects it, so a touch screen can delete it from the bar
+              if (Math.abs(dx) + Math.abs(dy) > 3) onPlace(b.left + b.width / 2 + dx, b.top + b.height / 2 + dy, q.id);
+              else onSelect(q.id);
             }}
           />
+          {selected === q.id && (
+            <Bar at={{ left: b.left, top: b.top, bottom: b.top + b.height }}>
+              <button onClick={() => onRemove(q.id)}>Delete</button>
+            </Bar>
+          )}
+          </Fragment>
         );
       })}
 
@@ -399,7 +467,7 @@ export default function PdfPage({
           selected={selected === a.id}
           onSelect={() => onSelect(a.id)}
           onMove={(dx, dy) => onMoveAdd(a.id, dx, dy)}
-          onResize={(dx) => onResizeAdd(a.id, dx)}
+          onResize={(k) => onResizeAdd(a.id, k)}
           onChange={(patch) => onChangeAdd(a.id, patch)}
           onRemove={() => onRemoveAdd(a.id)}
         />
@@ -440,38 +508,46 @@ export default function PdfPage({
       {redactions.map((b) => {
         const s = screenBox(vp, [[b.left, b.top], [b.right, b.bottom]]);
         return (
-          <div
-            key={b.id}
-            className={`redact${failed.has(b.id) ? " failed" : ""}`}
-            tabIndex={0}
-            title={failed.has(b.id) ? "Can't remove what is under this box yet" : "Redacted — press Delete to undo"}
-            style={s}
-            onKeyDown={(ev) => {
-              if (ev.key === "Delete" || ev.key === "Backspace") onUnredact(b.id);
-            }}
-          />
+          <Fragment key={b.id}>
+            <div
+              className={`redact${failed.has(b.id) ? " failed" : ""}${selected === b.id ? " selected" : ""}`}
+              tabIndex={0}
+              title={failed.has(b.id) ? "Can't remove what is under this box yet" : "Redacted — click it to remove it"}
+              style={s}
+              // a tap selects it: the bar's Delete works on a touch screen, which has no Delete key
+              onClick={() => onSelect(b.id)}
+              onKeyDown={(ev) => {
+                if (ev.key === "Delete" || ev.key === "Backspace") onUnredact(b.id);
+              }}
+            />
+            {selected === b.id && (
+              <Bar at={{ left: s.left, top: s.top, bottom: s.top + s.height }}>
+                <button onClick={() => onUnredact(b.id)}>Delete</button>
+              </Bar>
+            )}
+          </Fragment>
         );
       })}
 
       {mode && (
         <div
-          className="pick"
+          className={`pick${boxModes.includes(mode) ? " box" : ""}`}
+          // a tap places: on click, so a scroll or pinch that starts on the page places nothing
+          onClick={(e) => !boxModes.includes(mode) && onPoint(...local(e))}
           onPointerDown={(e) => {
-            if (!boxModes.includes(mode)) {
-              // the tool ends on this press; without this the rest of the
-              // click lands on the text below and starts editing it
-              e.preventDefault();
-              return onPoint(...local(e));
-            }
+            if (!boxModes.includes(mode)) return;
+            // a second finger: two fingers scroll and zoom (App), so no box
+            if (sel) return setSel(null);
             e.currentTarget.setPointerCapture(e.pointerId);
             const [x, y] = local(e);
-            setSel([x, y, x, y]);
+            setSel([x, y, x, y, e.pointerId]);
           }}
-          onPointerMove={(e) => sel && setSel([sel[0], sel[1], ...local(e)])}
+          onPointerMove={(e) => sel?.[4] === e.pointerId && setSel([sel[0], sel[1], ...local(e), sel[4]])}
+          onPointerCancel={() => setSel(null)}
           onPointerUp={(e) => {
-            if (!sel) return;
+            if (sel?.[4] !== e.pointerId) return;
             setSel(null);
-            const r = [sel[0], sel[1], ...local(e)]; // as above: not the last render
+            const r = [sel[0], sel[1], ...local(e)]; // the end point from this event, not the last render
             if (Math.abs(r[2] - r[0]) > 3 && Math.abs(r[3] - r[1]) > 3) onArea(r);
           }}
         >
