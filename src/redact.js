@@ -154,7 +154,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
   const failed = new Set();
   const fail = (hits) => hits.forEach((b) => failed.add(b.id));
 
-  let gs = { ctm: ctm0, font: null, size: 0, tc: 0, tw: 0, th: 1, tl: 0, rise: 0, fill: "0 g", lum: 0, ca: 1, soft: false, lw: 1 };
+  let gs = { ctm: ctm0, font: null, size: 0, tc: 0, tw: 0, th: 1, tl: 0, rise: 0, fill: "0 g", lum: 0, ca: 1, lw: 1 };
   const stack = [];
   let tm = ID;
   let tlm = ID;
@@ -288,9 +288,6 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
         const eg = resources?.lookupMaybe?.(PDFName.of("ExtGState"), PDFDict)?.lookupMaybe(PDFName.of(operands[0]?.v ?? ""), PDFDict);
         const ca = eg?.lookupMaybe(PDFName.of("ca"), PDFNumber)?.asNumber();
         if (ca != null) gs.ca = ca;
-        // a soft mask (luminosity, say) fades what it covers just like opacity does
-        const sm = eg?.get(PDFName.of("SMask"));
-        if (sm) gs.soft = sm.toString() !== "/None";
         break;
       }
       case "m":
@@ -327,7 +324,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
           const xs = path.pts.map((q) => q[0]);
           const ys = path.pts.map((q) => q[1]);
           const box = { left: Math.min(...xs), right: Math.max(...xs), bottom: Math.min(...ys), top: Math.max(...ys) };
-          onPath?.({ start: path.start, end: tk.e, box, curvy: path.curvy, rect: path.rect, key: `${gs.fill}|${gs.ca}|${gs.soft}`, lum: gs.lum, ca: gs.ca, soft: gs.soft, pattern: !!gs.pattern, seq, stroke: "SsBb".includes(tk.v[0]), lw: Math.abs(gs.lw * Math.hypot(gs.ctm[0], gs.ctm[1])), wm: inWm || marks.some((o) => o.wm) }, bytes);
+          onPath?.({ start: path.start, end: tk.e, box, curvy: path.curvy, rect: path.rect, key: `${gs.fill}|${gs.ca}`, lum: gs.lum, ca: gs.ca, pattern: !!gs.pattern, seq, stroke: "SsBb".includes(tk.v[0]), lw: Math.abs(gs.lw * Math.hypot(gs.ctm[0], gs.ctm[1])), wm: inWm || marks.some((o) => o.wm) }, bytes);
         }
         path = null;
         break;
@@ -668,6 +665,26 @@ export async function renderImage(ctx, xo, W, H, getDocument, scale = 1) {
   }
 }
 
+// Does picture `d` (an image dict) show through anywhere? A stencil or colour
+// key Mask does; an SMask only if it is not 255 everywhere (some scanners
+// write an all-opaque one, and then the picture is a plain scan).
+const seen = new WeakMap(); // image dict -> answer: a picture is drawn many times
+export function seeThrough(d) {
+  if (!seen.has(d)) seen.set(d, seeThroughNow(d));
+  return seen.get(d);
+}
+function seeThroughNow(d) {
+  if (d.has(PDFName.of("Mask"))) return true;
+  const sm = d.lookup(PDFName.of("SMask"));
+  if (!sm) return false;
+  if (!(sm instanceof PDFRawStream) || sm.dict.lookup(PDFName.of("BitsPerComponent"))?.asNumber?.() !== 8) return true;
+  try {
+    return !decodePDFRawStream(sm).decode().every((v) => v === 255);
+  } catch {
+    return true;
+  }
+}
+
 // The page-sized pictures drawn on page `pageIndex` (scans, full-page
 // backgrounds), with their refs: [ref, xo, W, H]. Stencil masks, pictures with
 // an SMask or Mask (see-through) and pictures under 500x500 px (logos, stamps)
@@ -698,7 +715,7 @@ export function pagePictures(doc, pageIndex) {
     const H = d.lookupMaybe(PDFName.of("Height"), PDFNumber)?.asNumber();
     // ponytail: 500x500 px is "page sized"; lower it if small scans get missed
     // see-through pictures (seals, logos) aren't scans: their pixels under the mask are junk
-    if (!W || !H || W * H < 250000 || d.get(PDFName.of("ImageMask"))?.toString() === "true" || d.has(PDFName.of("SMask")) || d.has(PDFName.of("Mask"))) continue;
+    if (!W || !H || W * H < 250000 || d.get(PDFName.of("ImageMask"))?.toString() === "true" || seeThrough(d)) continue;
     out.push([ref, xo, W, H]);
   }
   return out;
@@ -730,7 +747,7 @@ export async function cleanImageMarks(doc, pageIndex, { getDocument, only = null
     const rgba = before.slice();
     if (!cleanImageMark(rgba, W, H)) continue;
     const d = xo.dict;
-    if (filtersOf(d).some((f) => LOSSY.includes(f)) && !d.has(PDFName.of("SMask"))) {
+    if (filtersOf(d).some((f) => LOSSY.includes(f)) && !d.has(PDFName.of("SMask"))) { // an opaque SMask takes the lossless path below, mask kept
       ctx.assign(ref, patchedPicture(ctx, ctx.register(xo), before, rgba, W, H));
     } else {
       const keep = {};
@@ -1035,7 +1052,7 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
     onImage(xo, a) {
       // a scan fills the page: cleanImageMarks paints its mark out instead. A
       // page-sized picture with see-through parts is an overlay, so it counts.
-      const scan = (a.right - a.left) * (a.top - a.bottom) > 0.8 * pw * ph && !xo.dict.has(PDFName.of("SMask"));
+      const scan = (a.right - a.left) * (a.top - a.bottom) > 0.8 * pw * ph && !seeThrough(xo.dict);
       if (!scan && a.left <= x && x <= a.right && a.bottom <= y && y <= a.top) logo = xo;
     },
     onInline(span, a, bytes) {
@@ -1047,7 +1064,7 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
       paths.get(bytes).push(p);
       const b = p.box;
       // a watermark is see-through or light; dark shapes are the letter's own
-      if ((p.ca < 1 || p.soft || p.lum >= 0.55 || p.pattern) && b.left - 2 <= x && x <= b.right + 2 && b.bottom - 2 <= y && y <= b.top + 2) shape = { p, bytes };
+      if ((p.ca < 1 || p.lum >= 0.55 || p.pattern) && b.left - 2 <= x && x <= b.right + 2 && b.bottom - 2 <= y && y <= b.top + 2) shape = { p, bytes };
     },
   });
   // slanted text beats a picture or shape, which beat faint level text; dark
@@ -1140,15 +1157,13 @@ function removeShapes(doc, { p, bytes }, list, fontCache) {
   return cutEverywhere(doc, fontCache, bytes.subarray(run[0].start, run.at(-1).end));
 }
 
-// Cuts every copy of the content bytes `needles` (one or a list) from every page and form.
-export function cutEverywhere(doc, fontCache, needles) {
-  const list = [].concat(needles);
+// Cuts every copy of the content bytes `needle` from every page and form.
+export function cutEverywhere(doc, fontCache, needle) {
   let removed = 0;
   rewriteAll(doc, fontCache, {
     extraCuts(b) {
       const found = [];
-      for (const needle of list)
-        for (let k = indexOf(b, needle, 0); k >= 0; k = indexOf(b, needle, k + needle.length)) found.push({ start: k, end: k + needle.length, src: "" });
+      for (let k = indexOf(b, needle, 0); k >= 0; k = indexOf(b, needle, k + needle.length)) found.push({ start: k, end: k + needle.length, src: "" });
       removed += found.length;
       return found;
     },
