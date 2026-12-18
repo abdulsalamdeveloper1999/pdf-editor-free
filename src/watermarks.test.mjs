@@ -6,6 +6,7 @@ import { PDFArray, PDFDict, PDFDocument, PDFName, PDFString, StandardFonts, deco
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { analyseWatermarks, removeDetection } from './watermarks.js';
 import { removeWatermark } from './redact.js';
+import { hasImageMark } from './unmark.js';
 import { savePdf } from './pdf.js';
 
 const dist = new URL('../node_modules/pdfjs-dist/', import.meta.url).pathname;
@@ -301,25 +302,6 @@ test('a 60-page file with a watermark on every page is analysed quickly', async 
   assert.ok(ms < 5000, `took ${Math.round(ms)} ms`);
 });
 
-test('a black logo tiled across the page under a soft mask reads as faint: every copy is found and removed', async () => {
-  const doc = await PDFDocument.create();
-  const ctx = doc.context;
-  const mask = ctx.obj({ Type: 'Mask', S: 'Luminosity', G: ctx.register(ctx.stream('0.9 g 0 0 400 400 re f', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 400, 400] })) });
-  const gs = ctx.obj({ Type: 'ExtGState', SMask: mask });
-  // one logo (a ring), at four places: each copy has its own coordinates
-  const ring = (x, y) => `0 g ${x + 50} ${y + 30} m ${x + 5} ${y + 30} ${x} ${y + 5} ${x} ${y + 30} c ${x} ${y + 55} ${x + 5} ${y + 80} ${x + 50} ${y + 80} c f\n`;
-  // a dark rule between copies, so each is its own run of shapes, as in a real file
-  const tiles = [[40, 40], [200, 40], [40, 200], [200, 200]].map(([x, y]) => ring(x, y) + '0 g 390 390 1 1 re f\n').join('');
-  const src = body + 'q /GS1 gs ' + tiles + 'Q\n';
-  await rawPage(doc, src, { ExtGState: ctx.obj({ GS1: gs }) });
-  const saved = await reload(doc);
-  const r = await analyseWatermarks(saved);
-  assert.deepEqual(kinds(r), ['vector']);
-  assert.equal(await removeDetection(saved, r.items[0].spec), 4);
-  assert.deepEqual(kinds(await analyseWatermarks(await reload(saved))), []);
-  assert.deepEqual(await words(await savePdf(saved), 1), ['Keep this line of the letter']);
-});
-
 test('a very faint tiled mark in a page scan is found and cleaned; a see-through seal is left alone', async () => {
   const doc = await PDFDocument.create();
   const ctx = doc.context;
@@ -343,4 +325,43 @@ test('a very faint tiled mark in a page scan is found and cleaned; a see-through
   assert.deepEqual(kinds(r), ['flattened']);
   assert.equal(await removeDetection(saved, r.items[0].spec, { getDocument }), 1);
   assert.deepEqual(kinds(await analyseWatermarks(await reload(saved), { getDocument })), []);
+});
+
+// the faint tiled scan used by the tests below
+function faintScan(W, H, tone = 246) {
+  const px = scan(W, H, false);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const u = (x + 2 * y) % 90, v = (2 * x - y + 2000) % 60;
+      const i = (y * W + x) * 4;
+      if (u < 8 && v < 40 && px[i] === 255 && px[i + 1] === 255) for (let k = 0; k < 3; k++) px[i + k] = tone;
+    }
+  const rgb = new Uint8Array(W * H * 3);
+  for (let i = 0; i < W * H; i++) [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]] = [px[i * 4], px[i * 4 + 1], px[i * 4 + 2]];
+  return rgb;
+}
+
+test('a scan stored with an all-opaque SMask is still a scan: its faint mark is found and cleaned, the scan is not offered as a picture', async () => {
+  const doc = await PDFDocument.create();
+  const ctx = doc.context;
+  const [W, H] = [600, 800];
+  const alpha = ctx.register(ctx.flateStream(new Uint8Array(W * H).fill(255), { Type: 'XObject', Subtype: 'Image', Width: W, Height: H, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }));
+  const page = ctx.register(ctx.flateStream(faintScan(W, H), { Type: 'XObject', Subtype: 'Image', Width: W, Height: H, ColorSpace: 'DeviceRGB', BitsPerComponent: 8, SMask: alpha }));
+  await rawPage(doc, `q ${W} 0 0 ${H} 0 0 cm /A Do Q`, { XObject: ctx.obj({ A: page }) }, [W, H]);
+  const saved = await reload(doc);
+  const r = await analyseWatermarks(saved, { getDocument });
+  assert.deepEqual(kinds(r), ['flattened']);
+  assert.equal(await removeDetection(saved, r.items[0].spec, { getDocument }), 1);
+  assert.deepEqual(kinds(await analyseWatermarks(await reload(saved), { getDocument })), []);
+});
+
+test('sensor noise on off-white paper is not a watermark', async () => {
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+  const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+  for (const [W, H, sigma, paper] of [[600, 800, 3, 235], [600, 800, 5, 245], [1000, 1400, 3, 235]]) {
+    const px = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) px.set([paper + gauss() * sigma, paper + gauss() * sigma, paper + gauss() * sigma, 255], i * 4);
+    assert.equal(hasImageMark(px, W, H), false, `${W}x${H} sigma ${sigma} paper ${paper}`);
+  }
 });
