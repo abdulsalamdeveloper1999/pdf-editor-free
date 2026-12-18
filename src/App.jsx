@@ -168,6 +168,12 @@ export default function App() {
   const downloaded = useRef(null); // the edits as last downloaded (or as opened)
   const [toast, setToast] = useState(null); // { text, at, entry, now }: a short note with Undo for `entry`
   const [skipMark, setSkipMark] = useState(-1); // docId whose watermark banner was dismissed
+  // { text, done?, total? } while a watermark removal runs, its progress bar. The
+  // success toast waits in `announce` until the pages are rebuilt, so "removed"
+  // is only said once the page shows it.
+  const [working, setWorking] = useState(null);
+  const announce = useRef(null);
+  const paint = () => new Promise((ok) => setTimeout(ok, 30)); // let the bar show before heavy work blocks the page
   const toastAt = toast?.at; // the timer restarts per toast, not when it notes its state
   useEffect(() => {
     if (!toastAt) return;
@@ -556,8 +562,10 @@ export default function App() {
       const entry = { pageIndex, x, y, cut };
       change((d) => ({ ...d, watermarks: [...d.watermarks, entry] }));
       setStatus("");
-      setToast({ text: `Watermark removed — ${n} cop${n === 1 ? "y" : "ies"} gone from every page`, at: Date.now(), entry });
+      announce.current = { text: `Watermark removed — ${n} cop${n === 1 ? "y" : "ies"} gone from every page`, entry };
+      setWorking({ text: "Updating the pages…" });
     } catch (err) {
+      setWorking(null);
       setStatus(`Could not remove the watermark — ${err.message}`);
     }
   }
@@ -565,17 +573,26 @@ export default function App() {
   // the pixels. Tried on the current document first, so a miss says so.
   async function removeImageMarks(pageIndexes, clicked) {
     try {
-      setStatus("Removing the watermark from the page image…");
+      setWorking({ text: "Removing the watermark from the page image…", done: 0, total: pageIndexes.length });
+      await paint();
       const doc = await PDFDocument.load(await currentBytes());
       const hit = [];
-      for (const i of pageIndexes) if (await cleanImageMarks(doc, i, { getDocument })) hit.push(i);
-      if (!hit.length)
+      for (const [k, i] of pageIndexes.entries()) {
+        setWorking((w) => ({ ...w, done: k }));
+        await paint();
+        if (await cleanImageMarks(doc, i, { getDocument })) hit.push(i);
+      }
+      if (!hit.length) {
+        setWorking(null);
         return setStatus(clicked ? "No watermark there — click right on one of its letters" : "No watermark found in the page image");
+      }
       const entries = hit.map((pageIndex) => ({ pageIndex, image: true }));
       change((d) => ({ ...d, watermarks: [...d.watermarks, ...entries] }));
       setStatus("");
-      setToast({ text: `Watermark removed from the image of ${hit.length} page${hit.length === 1 ? "" : "s"}`, at: Date.now(), entry: entries[0] });
+      announce.current = { text: `Watermark removed from the image of ${hit.length} page${hit.length === 1 ? "" : "s"}`, entry: entries[0] };
+      setWorking({ text: "Updating the pages…" });
     } catch (err) {
+      setWorking(null);
       setStatus(`Could not remove the watermark — ${err.message}`);
     }
   }
@@ -590,19 +607,28 @@ export default function App() {
       if (!confirm(`${why.filter(Boolean).join("\n\n")}\n\nOnly remove it if you own this document or are allowed to change it. Remove anyway?`)) return;
     }
     try {
+      setWorking({ text: `Removing ${list.length === 1 ? "watermark" : "watermarks"}…`, done: 0, total: list.length });
+      await paint();
       const doc = await PDFDocument.load(await currentBytes());
       const entries = [];
-      for (const it of list) {
+      for (const [k, it] of list.entries()) {
+        setWorking((w) => ({ ...w, done: k }));
+        await paint();
         const cut = [];
         // pixels are cleaned when the file is built; the rest is tried now, so a miss says so
         const n = it.spec.kind === "raster" ? 1 : await removeDetection(doc, it.spec, { getDocument, cut });
         if (n) entries.push({ id: it.id, spec: it.spec, cut });
       }
-      if (!entries.length) return setStatus("Nothing to remove — that watermark was already edited away");
+      if (!entries.length) {
+        setWorking(null);
+        return setStatus("Nothing to remove — that watermark was already edited away");
+      }
       setStatus("");
       change((d) => ({ ...d, watermarks: [...d.watermarks, ...entries] }));
-      setToast({ text: entries.length === 1 ? "Watermark removed" : `${entries.length} watermarks removed`, at: Date.now(), entry: entries[0] });
+      announce.current = { text: entries.length === 1 ? "Watermark removed" : `${entries.length} watermarks removed`, entry: entries[0] };
+      setWorking({ text: "Updating the pages…" }); // the rebuild below paints the pixels out: the slow part
     } catch (err) {
+      setWorking(null);
       setStatus(`Could not remove the watermark — ${err.message}`);
     }
   }
@@ -709,6 +735,8 @@ export default function App() {
           built.current = null;
           if (!dead) {
             setStale(false);
+            announce.current = null;
+            setWorking(null);
             setStatus(`Could not build the edited file — ${err.message}`);
           }
           return;
@@ -722,6 +750,12 @@ export default function App() {
         }),
       );
       setStale(false);
+      // a watermark removal waits for the pages to show it before saying so
+      if (announce.current) {
+        setToast({ ...announce.current, at: Date.now() });
+        announce.current = null;
+      }
+      setWorking(null);
     }, 150);
     return () => {
       dead = true;
@@ -1453,6 +1487,7 @@ export default function App() {
         {hasPages && marksOpen && (
           <WatermarkPanel
             scan={scan}
+            working={!!working}
             removed={removedMarks}
             focus={focusMark}
             onFocus={showMark}
@@ -1599,6 +1634,17 @@ export default function App() {
             {!changes ? "No changes" : unsaved ? `${changes} change${changes > 1 ? "s" : ""} not downloaded` : "All changes downloaded"}
           </span>
         </footer>
+      )}
+      {working && (
+        <div className="toast busy" role="status" aria-live="polite">
+          <progress max={working.total || undefined} value={working.total ? working.done + 0.5 : undefined} aria-label={working.text} />
+          {working.text}
+          {working.total > 1 && (
+            <span>
+              {Math.min(working.done + 1, working.total)} of {working.total}
+            </span>
+          )}
+        </div>
       )}
       {toast && (
         <div className="toast" role="status" key={toast.at}>
