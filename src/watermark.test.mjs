@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PDFDocument, StandardFonts, degrees, grayscale } from 'pdf-lib';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { findWatermark, removeWatermark, wipedBy } from './redact.js';
+import { findPictureMark, findWatermark, removeWatermark, wipedBy } from './redact.js';
 import { savePdf } from './pdf.js';
 
 const words = async (bytes, n) =>
@@ -267,4 +267,68 @@ test('a watermark drawn as faint shapes goes from every page; table shading in t
     assert.ok(c.includes('40 300 150 20 re f') && c.includes('20 20 m 40 40'), 'cell and dark logo stay');
   }
   assert.deepEqual(await words(await savePdf(saved), 1), ['Keep me']);
+});
+
+test('faint level text is a watermark; dark text in the same font and size stays', async () => {
+  const doc = await PDFDocument.create();
+  const mark = 'q 0.8 g BT /F1 12 Tf 150 200 Td (CONFIDENTIAL) Tj ET Q\n';
+  await rawPage(doc, body + mark + 'BT /F1 12 Tf 40 100 Td (Also kept) Tj ET\n');
+  await rawPage(doc, body + mark);
+  const saved = await PDFDocument.load(await doc.save());
+  assert.equal(removeWatermark(saved, 0, 44, 363), 0); // dark text: nothing
+  assert.equal(removeWatermark(saved, 0, 155, 203), 2);
+  const out = await savePdf(saved);
+  assert.deepEqual(await words(out, 1), ['Keep me', 'Also kept']);
+  assert.deepEqual(await words(out, 2), ['Keep me']);
+});
+
+test('a stamp annotation used as a watermark goes from every page; other annotations stay', async () => {
+  const doc = await PDFDocument.create();
+  const ctx = doc.context;
+  for (let i = 0; i < 2; i++) {
+    const p = await rawPage(doc, body);
+    p.node.set(PDFName.of('Annots'), ctx.obj([
+      ctx.register(ctx.obj({ Type: 'Annot', Subtype: 'Stamp', Rect: [100, 100, 300, 200], Name: 'Draft' })),
+      ctx.register(ctx.obj({ Type: 'Annot', Subtype: 'Link', Rect: [40, 355, 100, 375] })),
+    ]));
+  }
+  const saved = await PDFDocument.load(await doc.save());
+  assert.equal(removeWatermark(saved, 0, 150, 150), 2);
+  for (const i of [0, 1]) {
+    const kinds = saved.getPages()[i].node.lookup(PDFName.of('Annots')).asArray().map((r) => saved.context.lookup(r).get(PDFName.of('Subtype')).toString());
+    assert.deepEqual(kinds, ['/Link']);
+  }
+});
+
+test('a pattern-filled overlay and a picture written into the content are watermarks too', async () => {
+  const doc = await PDFDocument.create();
+  const ctx = doc.context;
+  const pattern = ctx.register(ctx.stream('0.9 g 0 0 m 10 10 l 10 0 l f', { Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 20, 20], XStep: 20, YStep: 20, Resources: ctx.obj({}) }));
+  await rawPage(doc, body + 'q /Pattern cs /P1 scn 50 50 300 250 re f Q\n', { Pattern: ctx.obj({ P1: pattern }) });
+  const inline = 'q 100 0 0 100 150 150 cm BI /W 2 /H 2 /BPC 8 /CS /G ID \x80\x90\xa0\xb0 EI Q\n';
+  await rawPage(doc, body + inline);
+  await rawPage(doc, body + inline);
+  const saved = await PDFDocument.load(await doc.save());
+  assert.equal(removeWatermark(saved, 0, 100, 100), 1);
+  assert.ok(!content(saved, 0).includes('/P1 scn 50 50 300 250 re f'));
+  assert.equal(removeWatermark(saved, 1, 200, 200), 2);
+  for (const i of [1, 2]) assert.ok(!content(saved, i).includes(' ID '), `inline picture gone from page ${i + 1}`);
+  assert.deepEqual(await words(await savePdf(saved), 2), ['Keep me']);
+});
+
+test('the banner finds a see-through picture laid over every page, not a small letterhead logo', async () => {
+  const doc = await PDFDocument.create();
+  const logo = await doc.embedPng(png(40, 40, [30, 90, 200, 255]));
+  const mark = await doc.embedPng(png(60, 60, [30, 90, 200, 60]));
+  for (let i = 0; i < 3; i++) {
+    const p = doc.addPage([400, 400]);
+    p.drawImage(logo, { x: 10, y: 350, width: 40, height: 40 });
+    if (i) p.drawImage(mark, { x: 50, y: 50, width: 300, height: 300 });
+  }
+  const saved = await PDFDocument.load(await doc.save());
+  const found = findPictureMark(saved);
+  assert.deepEqual([found.pages, found.pageIndex, found.x, found.y], [2, 1, 200, 200]);
+  assert.equal(removeWatermark(saved, found.pageIndex, found.x, found.y), 2);
+  assert.equal(findPictureMark(saved), null);
+  for (const n of [1, 2, 3]) assert.equal(await images(await savePdf(saved), n), 1); // the letterhead logo stays
 });
