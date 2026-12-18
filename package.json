@@ -11,7 +11,7 @@
     "test": "node --test",
     "app": "vite build && electron .",
     "dist": "vite build && electron-builder",
-    "smoke": "vite build && electron electron/smoke.cjs"
+    "smoke": "vite build && electron electron/smoke.cjs && electron electron/signing-smoke.cjs"
   },
   "devDependencies": {
     "@capacitor/cli": "^9.1.0",

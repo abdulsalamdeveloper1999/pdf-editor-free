@@ -85,17 +85,17 @@ export default function Signature({ last: previous, onDone, onClose }) {
   const lastUrl = useMemo(() => previous && URL.createObjectURL(new Blob([previous.bytes], { type: "image/png" })), [previous]);
   useEffect(() => () => lastUrl && URL.revokeObjectURL(lastUrl), [lastUrl]);
   return (
-    <dialog ref={dlg} className="sign" onClose={onClose}>
-      <h2>Add your signature</h2>
+    <dialog ref={dlg} className="sign" aria-labelledby="sign-title" onClose={onClose}>
+      <h2 id="sign-title">Add your signature</h2>
       {previous && (
         <button className="last-sig" onClick={() => onDone(previous)}>
           <img src={lastUrl} alt="" />
           Use last signature
         </button>
       )}
-      <div className="seg" role="tablist">
+      <div className="seg" role="group" aria-label="Signature method">
         {["draw", "type"].map((t) => (
-          <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
+          <button key={t} aria-pressed={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
             {t === "draw" ? "Draw" : "Type"}
           </button>
         ))}
@@ -121,12 +121,14 @@ export default function Signature({ last: previous, onDone, onClose }) {
         <input
           className="typed"
           autoFocus
+          aria-label="Type your name"
           placeholder="Type your name"
           value={name}
           onChange={(e) => setName(e.target.value)}
           style={{ fontFamily: `"${FACE}", cursive` }}
         />
       )}
+      <p className="sub">Choose where to place it on the next screen. You can move and resize it there.</p>
       <div className="row end">
         {tab === "draw" && (
           <button className="ghost" onClick={clear} disabled={!inked}>

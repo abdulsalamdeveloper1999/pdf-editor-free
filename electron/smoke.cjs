@@ -32,7 +32,7 @@ app.whenReady().then(async () => {
       for (let n = 0; n < 60 && document.querySelectorAll('.tx').length === 0; n++)
         await new Promise((r) => setTimeout(r, 250));
       return {
-        status: document.querySelector('.foot p').textContent,
+        status: document.querySelector('.status .msg').textContent,
         pages: document.querySelectorAll('.page').length,
         runs: document.querySelectorAll('.tx').length,
         first: document.querySelector('.tx')?.textContent ?? null,

@@ -1,3 +1,4 @@
+import workspaceArt from "./workspace.svg";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getDocument } from "./pdfjs";
 import { PDFDocument } from "pdf-lib";
@@ -24,15 +25,12 @@ import { inFolder, redactInPdf, replaceInPdf } from "./batch";
 
 const SCALE = 1.5; // 100% zoom, in CSS px per PDF unit
 const LAUNCH_HIDDEN = "launch-banner-hidden";
-const moreTools = (el) => {
-  el.classList.toggle("more-left", el.scrollLeft > 2);
-  el.classList.toggle("more-right", el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
-};
+const PRIMARY_TOOLS = [null, "addtext", "sign", "highlight"];
 const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const ADD_SIZE = 14; // new text, in pt
 const ADD_COLOR = "#000000";
 const STAMP_WIDTH = 200; // new images and signatures, in pt
-const PHONE = "(max-width: 700px), (max-height: 500px) and (pointer: coarse)"; // keep in sync with index.css
+const PHONE = "(max-width: 800px), (max-height: 500px) and (pointer: coarse)"; // keep in sync with index.css
 
 // Everything the user has changed, as one value: each change is one undo step.
 const EMPTY = { edits: {}, pastes: [], redactions: [], redactTerms: [], adds: [], fields: {}, order: [], watermarks: [] };
@@ -143,7 +141,27 @@ export default function App() {
     refreshStore();
   }, []);
   const [password, setPassword] = useState("");
-  const [sheet, setSheet] = useState(false); // phone: the side panel, shown as a bottom sheet
+  const [sheet, setSheet] = useState(false);
+  const [compact, setCompact] = useState(() => matchMedia(PHONE).matches);
+  const [showPages, setShowPages] = useState(() => !matchMedia(PHONE).matches);
+  const moreRef = useRef(null);
+  const startTool = useRef(null);
+  const chooseFile = (tool = null) => {
+    startTool.current = tool;
+    fileRef.current.click();
+  };
+  useEffect(() => {
+    const query = matchMedia(PHONE);
+    const update = () => {
+      setCompact(query.matches);
+      setShowPages(!query.matches);
+      setSheet(false);
+      moreRef.current?.close();
+    };
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
   const [resume, setResume] = useState(null); // auto-saved session offered on the start screen
   const downloaded = useRef(null); // the edits as last downloaded (or as opened)
   const [toast, setToast] = useState(null); // { text, at, entry, now }: a short note with Undo for `entry`
@@ -206,19 +224,29 @@ export default function App() {
   };
   // opening another file over changes not yet downloaded asks first: the auto-saved
   // session is replaced by the new file, so they could not be got back
-  const open = async (file) => {
+  const open = async (file, tool = null) => {
     if (!file) return;
     if (unsaved && !confirm(`Your changes to "${name.current}" aren't downloaded yet. Open "${plainName(file.name)}" and lose them?`)) return;
-    load(new Uint8Array(await file.arrayBuffer()), plainName(file.name));
+    if (resume && !pages.length && !confirm(`Opening another PDF will replace your saved session for "${resume.name}". Continue?`)) return;
+    load(new Uint8Array(await file.arrayBuffer()), plainName(file.name), null, tool);
   };
   const openRef = useRef(open);
   openRef.current = open;
   useEffect(() => onOpenedFile((f) => openRef.current(f)), []);
 
+  async function openSample() {
+    try {
+      const r = await fetch("sample.pdf");
+      if (!r.ok) throw Error();
+      await load(new Uint8Array(await r.arrayBuffer()), "Sample invoice.pdf");
+    } catch {
+      setStatus("Could not open the sample. Choose a PDF from your device.");
+    }
+  }
+
   // `now`: edits to put back, from the auto-saved session
-  async function load(bytes, fileName, now) {
+  async function load(bytes, fileName, now, tool = null) {
     setStatus("Loading…");
-    setResume(null);
     const seq = ++opened.current;
     try {
       const copy = bytes.slice(); // pdf.js takes over `bytes`
@@ -247,16 +275,20 @@ export default function App() {
       setDraft(null);
       setSelected(null);
       setRedrawn({});
-      setMode(null);
+      setResume(null);
+      setMode(tool === "sign" ? null : tool);
       setStamp(null);
-      setSigning(false);
+      setSigning(tool === "sign");
+      setCurrent(1);
+      setSheet(false);
+      setShowPages(!matchMedia(PHONE).matches);
+      setFind("");
+      setReplace("");
+      setBatch(null);
       setPassword("");
       setDocId((d) => d + 1);
-      setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}`);
+      setStatus("");
       track("pdf-opened");
-      // a phone opens the page at the width of the screen
-      if (matchMedia(PHONE).matches) setZoom(fitZoom(out[0].page, 0) ?? 1);
-
       const scanned = await readScans(out, seq);
       if (scanned && seq === opened.current)
         setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}, ${scanned} scanned (read with OCR)`);
@@ -342,7 +374,7 @@ export default function App() {
     return pages.flatMap((p) => p.items).filter((it) => kept.has(it.page - 1) && !covered(it));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pages, redactions, watermarks, order]);
-  const textOf = (it) => edits[it.id] ?? it.str;
+  const textOf = useCallback((it) => edits[it.id] ?? it.str, [edits]);
   // gone once removed (its text leaves allItems), back on Undo
   const mark = useMemo(() => findWatermark(allItems), [allItems]);
   // scanned pages whose picture carries a watermark, not yet cleaned
@@ -357,7 +389,7 @@ export default function App() {
     return allItems
       .map((it) => ({ it, n: countMatches(textOf(it), find, matchCase) }))
       .filter((m) => m.n > 0);
-  }, [allItems, edits, find, matchCase]);
+  }, [allItems, textOf, find, matchCase]);
 
   const total = matches.reduce((a, m) => a + m.n, 0);
   const approx = allItems.filter((it) => it.ocr?.approx || redrawn[it.id]);
@@ -446,7 +478,9 @@ export default function App() {
   // put) or by a pinch (`centre`: its middle staying put).
   function resizeAdd(id, k, centre) {
     const a = adds.find((x) => x.id === id);
+    if (!a || !Number.isFinite(k)) return;
     const vp = vpOf(a.pageIndex);
+    k = Math.max(Math.min(1, 24 / (a.w * vp.scale)), k);
     const topLeft = (b) => {
       const v = corners(b).map(([x, y]) => vp.convertToViewportPoint(x, y));
       return [Math.min(...v.map((p) => p[0])), Math.min(...v.map((p) => p[1])), Math.max(...v.map((p) => p[0])), Math.max(...v.map((p) => p[1]))];
@@ -477,7 +511,7 @@ export default function App() {
       const [w, h] = [STAMP_WIDTH, STAMP_WIDTH * stamp.ratio];
       const c = corners({ x: 0, y: 0, w, h, rot });
       const id = crypto.randomUUID();
-      const img = { id, kind: "image", pageIndex, x: cx - (c[0][0] + c[2][0]) / 2, y: cy - (c[0][1] + c[2][1]) / 2, w, h, rot, bytes: stamp.bytes };
+      const img = { id, kind: "image", signature: mode === "sign", pageIndex, x: cx - (c[0][0] + c[2][0]) / 2, y: cy - (c[0][1] + c[2][1]) / 2, w, h, rot, bytes: stamp.bytes };
       // a tap near the edge places it just inside
       changeAdds((prev) => [...prev, { ...img, ...onPage(img, pages[pageIndex].page.view) }]);
       setSelected(id);
@@ -638,12 +672,15 @@ export default function App() {
     if (changed.length) setStale(true);
   }, [changed.length]);
 
-  const jump = (id) =>
+  const jump = (id) => {
+    if (compact) setSheet(false);
     document
       .getElementById(`t${id}`)
       ?.scrollIntoView({ block: "center", behavior: "smooth" });
+  };
 
   function replaceAll() {
+    if (compact) setSheet(false);
     setEdits((prev) => {
       const next = { ...prev };
       for (const it of allItems) {
@@ -690,6 +727,7 @@ export default function App() {
 
   // Every match of Find becomes a redaction box (each can still be removed).
   async function redactMatches() {
+    if (compact) setSheet(false);
     try {
       setStatus("Finding matches to redact…");
       const bytes = await currentBytes();
@@ -814,6 +852,17 @@ export default function App() {
   const resizeNow = useRef(null);
   const zoomToNow = useRef(null);
   const hasPages = pages.length > 0;
+  const image = adds.find((a) => a.kind === "image" && a.id === selected && order.some((o) => o.i === a.pageIndex));
+  const imageLabel = image?.signature ? "signature" : "image";
+  // Moving to another page ends image adjustment, so pinches never resize an offscreen signature.
+  useEffect(() => {
+    if (image && order[current - 1]?.i !== image.pageIndex) {
+      const el = mainRef.current.querySelector(".add.image.selected");
+      const r = el?.getBoundingClientRect();
+      const view = mainRef.current.getBoundingClientRect();
+      if (r && (r.bottom < view.top || r.top > view.bottom)) setSelected(null);
+    }
+  }, [current, image, order]);
   useEffect(() => {
     const m = mainRef.current;
     if (!m) return undefined;
@@ -824,11 +873,11 @@ export default function App() {
       return [(t[0].clientX + t[1].clientX) / 2 - r.left, (t[0].clientY + t[1].clientY) / 2 - r.top];
     };
     function start(e) {
-      if (e.touches.length !== 2) return;
+      if (e.touches.length !== 2 || p) return;
       const [x, y] = mid(e.touches);
-      // two fingers on a selected picture (a signature) resize it, not the page
-      const el = [...e.touches].map((t) => t.target.closest?.(".add.image.selected")).find(Boolean);
-      p = { d: gap(e.touches), z: zoomNow.current, floor: minZoomNow.current(), x, y, k: 1, dx: 0, dy: 0, el };
+      // A selected image owns the pinch even if both fingers start outside its thin outline.
+      const el = m.querySelector(".add.image.selected");
+      p = { d: Math.max(1, gap(e.touches)), z: zoomNow.current, floor: minZoomNow.current(), x, y, k: 1, dx: 0, dy: 0, el };
       (el ?? m).dataset.pinch = "1"; // a one-finger drag under it stops (PdfPage)
       if (!el) m.style.transformOrigin = `${x}px ${y}px`;
     }
@@ -836,7 +885,7 @@ export default function App() {
       if (!p || e.touches.length !== 2) return;
       e.preventDefault();
       if (p.el) {
-        p.k = gap(e.touches) / p.d;
+        p.k = Math.max(Math.min(1, 24 / p.el.offsetWidth), gap(e.touches) / p.d);
         p.el.style.transform = `scale(${p.k})`;
         return;
       }
@@ -846,17 +895,18 @@ export default function App() {
       [p.dx, p.dy] = [x - p.x, y - p.y];
       m.style.transform = `translate(${p.dx}px, ${p.dy}px) scale(${p.k})`;
     }
-    function end() {
+    function end(e) {
       if (!p) return;
       const { k, z, x, y, dx, dy, el } = p;
       p = null;
       delete (el ?? m).dataset.pinch;
       if (el) {
         el.style.transform = "";
-        if (Math.abs(k - 1) >= 0.01) resizeNow.current(el.dataset.id, k, true);
+        if (e.type !== "touchcancel" && Math.abs(k - 1) >= 0.01) resizeNow.current(el.dataset.id, k, true);
         return;
       }
       m.style.transform = "";
+      if (e.type === "touchcancel") return;
       if (Math.abs(k - 1) < 0.01) return m.scrollBy(-dx, -dy);
       zoomToNow.current(z * k, x, y, dx, dy);
     }
@@ -879,8 +929,9 @@ export default function App() {
   // the zoom at which `page` fills the width of the view
   function fitZoom(page, rot) {
     const m = mainRef.current;
+    if (!m) return null;
     const pad = parseFloat(getComputedStyle(m).paddingLeft) * 2;
-    return page && (m.clientWidth - pad) / viewport(page, SCALE, rot).width;
+    return page && Math.min(ZOOMS.at(-1), (m.clientWidth - pad) / viewport(page, SCALE, rot).width);
   }
   // the smallest zoom: 50%, or less where the page only fits the width below that
   function minZoom() {
@@ -893,8 +944,42 @@ export default function App() {
   function fitWidth() {
     const o = order[current - 1];
     const z = o && fitZoom(pages[o.i].page, o.rot);
-    if (z) zoomTo(z);
+    if (z) zoomTo((fitted.current = { z, width: true }).z, 0, 0);
   }
+  // Measure the editor after the welcome screen unmounts. Keep the page fitted
+  // when side panels or orientation change, without reacting to the keyboard,
+  // but leave a zoom the user picked alone.
+  const fitted = useRef(null);
+  const fitCurrent = useRef(null);
+  fitCurrent.current = (first) => {
+    const o = order[first ? 0 : current - 1];
+    if (!o) return;
+    const fit = fitZoom(pages[o.i].page, o.rot);
+    const width = !first && fitted.current?.width;
+    const next = compact || width ? fit : Math.min(1, fit);
+    fitted.current = { z: next, width };
+    if (first) {
+      setZoom(next);
+      mainRef.current.scrollTo(0, 0);
+    } else zoomTo(next, 0, 0);
+  };
+  useLayoutEffect(() => {
+    if (!docId) return;
+    const main = mainRef.current;
+    fitCurrent.current(true);
+    let width = main.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === main.clientWidth) return;
+      width = main.clientWidth;
+      if (zoomNow.current === fitted.current?.z) fitCurrent.current(false);
+    });
+    observer.observe(main);
+    return () => observer.disconnect();
+  }, [docId]);
+  useLayoutEffect(() => {
+    if (current > order.length && order.length) setCurrent(order.length);
+  }, [order.length, current]);
+
   const movePage = (from, to) =>
     setOrder((prev) => {
       if (to < 0 || to >= prev.length || to === from) return prev;
@@ -902,8 +987,10 @@ export default function App() {
       next.splice(to, 0, ...next.splice(from, 1));
       return next;
     });
-  const goTo = (n) =>
+  const goTo = (n) => {
+    if (compact) setShowPages(false);
     mainRef.current?.querySelector(`[data-page="${n}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" });
+  };
   // the page that fills the top third of the view
   function onScroll(e) {
     const m = e.currentTarget;
@@ -921,11 +1008,20 @@ export default function App() {
     const k = e.key.toLowerCase();
     // inside a field, undo is the field's own
     const typing = e.target.closest?.("input, textarea, select, [contenteditable]");
-    if (cmd && k === "z" && !typing && pages.length) e.shiftKey ? redo() : undo();
+    if (cmd && k === "z" && !typing && pages.length) {
+      if (e.shiftKey) redo();
+      else undo();
+    }
     else if (cmd && k === "y" && !typing && pages.length) redo();
-    else if (cmd && k === "o") fileRef.current?.click();
+    else if (cmd && k === "o") chooseFile();
     else if (cmd && k === "s" && canSave) save();
-    else if (cmd && k === "f" && pages.length) findRef.current?.select();
+    else if (cmd && k === "f" && pages.length) {
+      if (compact) setShowPages(false);
+      setSheet(true);
+      requestAnimationFrame(() => findRef.current?.select());
+    }
+    else if (e.key === "Escape" && sheet) setSheet(false);
+    else if (e.key === "Escape" && compact && showPages) setShowPages(false);
     else if (e.key === "Escape" && (mode || selected)) {
       setMode(null);
       setSelected(null);
@@ -938,39 +1034,59 @@ export default function App() {
     window.addEventListener("keydown", on);
     return () => window.removeEventListener("keydown", on);
   }, []);
-  // a phone turned (or a window narrowed to phone size) refits the page to the
-  // new width; height-only changes, like the on-screen keyboard, are ignored
-  const refit = useRef(null);
-  refit.current = fitWidth;
-  useEffect(() => {
-    let width = innerWidth;
-    const on = () => {
-      if (innerWidth === width) return;
-      width = innerWidth;
-      if (matchMedia(PHONE).matches) refit.current();
-    };
-    window.addEventListener("resize", on);
-    return () => window.removeEventListener("resize", on);
-  }, []);
-
   const mac = /Mac/.test(navigator.platform);
   const key = (k) => (mac ? `⌘${k}` : `Ctrl+${k}`);
   const TOOLS = [
     { id: null, label: "Edit text", icon: "text", hint: "Click any text on the page to change it. Press Enter when done." },
-    { id: "addtext", label: "Add text", icon: "addtext", hint: "Click where the new text goes, then type. Drag it to move it." },
-    { id: "image", label: "Image", icon: "image", hint: "Click where the picture goes. Drag it to move it; drag its corner to resize.", pick: () => imageRef.current.click() },
-    { id: "sign", label: "Sign", icon: "sign", hint: "Click where your signature goes. Drag it to move it; drag its corner to resize.", pick: () => setSigning(true) },
-    { id: "highlight", label: "Highlight", icon: "highlight", hint: "Drag over the text to highlight. Click a highlight to delete it." },
+    { id: "addtext", label: "Add text", icon: "addtext", hint: "Click the page to start typing." },
+    { id: "image", label: "Image", icon: "image", hint: "Click the page to place your image.", pick: () => imageRef.current.click() },
+    { id: "sign", label: "Sign", icon: "sign", hint: "Click the page to place your signature.", pick: () => setSigning(true) },
+    { id: "highlight", label: "Highlight", icon: "highlight", hint: "Drag across text to highlight it." },
     { id: "comment", label: "Comment", icon: "comment", hint: "Click where the note goes, then type it." },
     { id: "copy", label: "Copy area", icon: "copy", hint: "Drag a box around the part of the page to copy." },
-    { id: "paste", label: "Paste", icon: "paste", off: !clip, hint: "Click where the copied area goes. Drag it to move it; click it to delete it." },
-    { id: "watermark", label: "Watermark", icon: "watermark", hint: "Click a letter of the watermark. Every copy of it, on every page, is removed from the file." },
-    { id: "redact", label: "Redact", icon: "redact", hint: "Drag over anything that must go. It is removed from the file, not just covered. Click a box to undo it." },
+    { id: "paste", label: "Paste", icon: "paste", off: !clip, hint: "Click the page to paste the copied area." },
+    { id: "watermark", label: "Watermark", icon: "watermark", hint: "Click a watermark to remove it from all pages." },
+    { id: "redact", label: "Redact", icon: "redact", hint: "Drag over content to remove it permanently on export." },
   ];
   // on a touch screen the hints say tap, not click
   if (matchMedia("(pointer: coarse)").matches)
     for (const t of TOOLS) t.hint = t.hint.replace(/\bClick\b/g, "Tap").replace(/\bclick\b/g, "tap");
   const tool = TOOLS.find((t) => t.id === mode) ?? TOOLS[0];
+  const toolButton = (t) => (
+    <button key={t.label} className={mode === t.id ? "on" : ""} aria-pressed={mode === t.id}
+      aria-label={t.label} title={t.label} disabled={t.off}
+      onClick={() => {
+        moreRef.current?.close();
+        setSelected(null);
+        if (t.pick) t.pick();
+        else setMode(t.id);
+      }}>
+      <Icon name={t.icon} /> {t.label}
+    </button>
+  );
+  const revert = () => change(() => ({ ...EMPTY, order: Array.from({ length: baseCount.current }, (_, i) => ({ i, rot: 0 })) }));
+  const modalPanel = hasPages && compact && (showPages || sheet);
+  const pagesButton = (
+    <button className="ghost pages-toggle" aria-expanded={showPages} aria-label="Show pages" onClick={() => setShowPages(!showPages)}>
+      <Icon name="pages" /> {compact ? `${current} / ${order.length}` : "Pages"}
+    </button>
+  );
+  const searchButton = (
+    <button className="ghost sheet-toggle" onClick={() => setSheet(!sheet)} aria-label="Find, replace and download options" aria-expanded={sheet}>
+      <Icon name="search" /> {compact ? "Find" : "Find & replace"}
+    </button>
+  );
+  const zoomControls = image ? (
+    <span className="move-hint">{compact ? "Drag to move · Pinch to resize" : "Drag the corner to resize"}</span>
+  ) : (
+    <div className="zoom" role="group" aria-label="Page zoom">
+      <button onClick={() => zoomBy(-1)} disabled={zoom <= minZoom() + 0.001} aria-label="Zoom out"><Icon name="minus" /></button>
+      <button className="fit" onClick={fitWidth} aria-label="Fit width" title="Fit width">
+        {Math.round(zoom * 100)}% <Icon name="fit" />
+      </button>
+      <button onClick={() => zoomBy(1)} disabled={zoom >= ZOOMS.at(-1)} aria-label="Zoom in"><Icon name="plus" /></button>
+    </div>
+  );
 
   return (
     <div
@@ -990,7 +1106,11 @@ export default function App() {
         else setStatus("That isn't a PDF. Drop a .pdf file to open it.");
       }}
     >
-      <input ref={fileRef} type="file" accept="application/pdf" hidden onChange={(e) => (open(e.target.files[0]), (e.target.value = ""))} />
+      <input ref={fileRef} type="file" accept="application/pdf" hidden onChange={(e) => {
+        open(e.target.files[0], startTool.current);
+        startTool.current = null;
+        e.target.value = "";
+      }} />
       <input
         ref={mergeRef}
         type="file"
@@ -1040,7 +1160,7 @@ export default function App() {
         />
       )}
 
-      <header className="top">
+      <header className="top" inert={modalPanel}>
         <a className="brand" href={native ? undefined : "/"} title={native ? undefined : "PDF Owner home"}>
           <svg className="mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <rect width="24" height="24" rx="6" fill="currentColor" />
@@ -1055,45 +1175,31 @@ export default function App() {
             <span>{order.length} page{order.length > 1 ? "s" : ""}</span>
           </div>
         )}
-        <div className="actions">
-          {pages.length > 0 && (
-            <>
-              <button className="ghost icon-only" onClick={undo} disabled={!hist.past.length} title={`Undo (${key("Z")})`} aria-label="Undo">
-                <Icon name="undo" />
-              </button>
-              <button className="ghost icon-only" onClick={redo} disabled={!hist.future.length} title={`Redo (${key(mac ? "⇧Z" : "Y")})`} aria-label="Redo">
-                <Icon name="redo" />
-              </button>
-            </>
-          )}
-          <button className="ghost" onClick={() => fileRef.current.click()} title={`Open (${key("O")})`} aria-label="Open">
-            <Icon name="open" /> <span className="label">Open</span>
-          </button>
-          {pages.length > 0 && (
-            <>
-              {/* back to the file as opened: every change, one Undo away */}
-              <button
-                className="ghost revert"
-                onClick={() => change(() => ({ ...EMPTY, order: Array.from({ length: baseCount.current }, (_, i) => ({ i, rot: 0 })) }))}
-                disabled={!changes}
-              >
-                Revert all
-              </button>
-              <button className="ghost icon-only sheet-toggle" onClick={() => setSheet((v) => !v)} aria-label="Find, replace and download options" aria-expanded={sheet}>
-                <Icon name="search" />
-              </button>
-              <button className="primary" onClick={save} disabled={!canSave} title={`Download (${key("S")})`} aria-label="Download">
-                <Icon name="download" /> <span className="label">Download</span>
-                {unsaved && <span className="badge">{changes}</span>}
-              </button>
-            </>
-          )}
-        </div>
+        {!hasPages && <span className="privacy"><Icon name="shield" /> Files stay on this device</span>}
+        {hasPages && (
+          <div className="actions">
+            <button className="ghost icon-only" onClick={undo} disabled={!hist.past.length} title={`Undo (${key("Z")})`} aria-label="Undo">
+              <Icon name="undo" />
+            </button>
+            <button className="ghost icon-only" onClick={redo} disabled={!hist.future.length} title={`Redo (${key(mac ? "⇧Z" : "Y")})`} aria-label="Redo">
+              <Icon name="redo" />
+            </button>
+            <button className="ghost" onClick={() => chooseFile()} title={`Open (${key("O")})`} aria-label="Open">
+              <Icon name="open" /> <span className="label">Open</span>
+            </button>
+            <button className="ghost revert" onClick={revert} disabled={!changes}>Revert all</button>
+            {!compact && searchButton}
+            <button className="primary" onClick={save} disabled={!canSave} title={`Download (${key("S")})`} aria-label="Download">
+              <Icon name="download" /> <span>{compact ? "Save" : "Download"}</span>
+              {unsaved && <span className="badge">{changes}</span>}
+            </button>
+          </div>
+        )}
       </header>
       {launchFree() && !hasPro() && !launchHidden && (
-        <div className="notice launch">
-          <span>
-            Launch offer: every Pro feature is free until 8 January.{native ? "" : ` Pro is normally from ${PLANS[0].price} a month.`}
+        <div className="notice launch" inert={modalPanel}>
+          <Icon name="spark" /><span>
+            Launch offer: every Pro feature is free until 8 January.{native || compact ? "" : ` Pro is normally from ${PLANS[0].price} a month.`}
           </span>
           <button className="primary" onClick={() => setPaywall(true)}>
             See Pro plans
@@ -1108,66 +1214,48 @@ export default function App() {
         </div>
       )}
 
-      {pages.length > 0 && (
-        <div className="tools">
-          {/* on a phone the tools scroll sideways: a faded edge shows there are more */}
-          <div className="seg" role="toolbar" aria-label="Tools" ref={(el) => el && moreTools(el)} onScroll={(e) => moreTools(e.currentTarget)}>
-            {TOOLS.map((t) => (
-              <button
-                key={t.label}
-                className={mode === t.id ? "on" : ""}
-                aria-pressed={mode === t.id}
-                aria-label={t.label}
-                title={t.label}
-                disabled={t.off}
-                onClick={() => {
-                  setSelected(null);
-                  if (t.pick) t.pick(); // picks the picture first; the mode starts once there is one
-                  else setMode(t.id);
-                }}
-              >
-                <Icon name={t.icon} /> <span className="label">{t.label}</span>
-              </button>
-            ))}
-          </div>
-          <p className={`hint${mode === "redact" ? " danger" : ""}`}>
-            {mode !== "watermark" && tool.hint /* shown in full in the bar below */}
-            {mode && mode !== "watermark" && <kbd>Esc</kbd>}
-          </p>
-          <div className="zoom" aria-label="Zoom">
-            <button onClick={() => zoomBy(-1)} disabled={zoom <= minZoom() + 0.001} aria-label="Zoom out">
-              <Icon name="minus" />
-            </button>
-            <span>{`${Math.round(zoom * 100)}%`}</span>
-            <button onClick={() => zoomBy(1)} disabled={zoom >= ZOOMS.at(-1)} aria-label="Zoom in">
-              <Icon name="plus" />
-            </button>
-            <button className="fit" onClick={fitWidth}>Fit width</button>
-          </div>
+      {hasPages && compact && <div className="view-controls" inert={modalPanel}>{pagesButton}{zoomControls}{searchButton}</div>}
+      {hasPages && (
+        <div className="tools" inert={modalPanel}>
+          {!compact && pagesButton}
+          {image ? (
+            <div className="image-tools" role="group" aria-label={`Adjust ${imageLabel}`}>
+              <div className="selection-name"><Icon name={image.signature ? "sign" : "image"} />
+                <b>{image.signature ? "Signature" : "Image"}</b>
+                {!compact && <span>Drag to move</span>}
+              </div>
+              <button aria-label={`Shrink ${imageLabel}`} onClick={() => resizeAdd(image.id, 1 / 1.15, true)}><Icon name="minus" /></button>
+              <button aria-label={`Enlarge ${imageLabel}`} onClick={() => resizeAdd(image.id, 1.15, true)}><Icon name="plus" /></button>
+              <button className="ghost" aria-label={`Delete ${imageLabel}`} onClick={() => { removeAdd(image.id); setSelected(null); }}><Icon name="trash" /></button>
+              <button className="primary" onClick={() => setSelected(null)}>Done</button>
+            </div>
+          ) : compact && mode ? (
+            <div className={`tool-hint${mode === "redact" ? " danger" : ""}`}>
+              <Icon name={tool.icon} /><span>{tool.hint}</span>
+              <button className="primary" onClick={() => setMode(null)}>{["highlight","redact"].includes(mode) ? "Done" : "Cancel"}</button>
+            </div>
+          ) : (
+            <div className="tool-list" role="group" aria-label="Tools">
+              {(compact ? TOOLS.filter((t) => PRIMARY_TOOLS.includes(t.id)) : TOOLS).map(toolButton)}
+              {compact && <button onClick={() => moreRef.current.showModal()}><Icon name="more" />More</button>}
+            </div>
+          )}
+          {!compact && zoomControls}
         </div>
       )}
-
-      {/* a phone has no room for the hint in the toolbar: what the tool does, under it */}
-      {pages.length > 0 && mode && mode !== "watermark" && (
-        <div className={`notice tool-hint${mode === "redact" ? " danger" : ""}`}>
-          <span>
-            <b>{tool.label}:</b> {tool.hint}
-          </span>
-          <button className="primary" onClick={() => setMode(null)}>
-            Done
-          </button>
-        </div>
-      )}
-      {pages.length > 0 &&
-        (mode === "watermark" ? (
-          <div className="notice">
-            <Icon name="watermark" />
-            <span>{tool.hint}</span>
-            <kbd>Esc</kbd>
+      {hasPages && compact && (
+        <dialog ref={moreRef} className="more" aria-label="More tools">
+          <h3>More tools<button className="ghost icon-only" aria-label="Close" onClick={() => moreRef.current.close()}><Icon name="close" /></button></h3>
+          <div className="more-grid">
+            {TOOLS.filter((t) => !PRIMARY_TOOLS.includes(t.id)).map(toolButton)}
+            <button onClick={() => { moreRef.current.close(); setSheet(true); }}><Icon name="lock" />Download options</button>
+            <button disabled={!changes} onClick={() => { moreRef.current.close(); revert(); }}><Icon name="undo" />Revert all</button>
           </div>
-        ) : (
+        </dialog>
+      )}
+      {hasPages && !mode && !image &&
           (mark || imageMarked.length > 0) && skipMark !== docId && (
-            <div className="notice">
+            <div className="notice" inert={modalPanel}>
               <Icon name="watermark" />
               <span>
                 {mark ? (
@@ -1183,12 +1271,17 @@ export default function App() {
                 <Icon name="close" />
               </button>
             </div>
-          )
-        ))}
+          )}
 
       <div className="body">
-        {pages.length > 0 && (
+        {hasPages && modalPanel && (
+          <button className="scrim" tabIndex={-1} aria-label="Close panel" onClick={() => { setShowPages(false); setSheet(false); }} />
+        )}
+        {hasPages && showPages && (
           <nav className="thumbs" aria-label="Pages">
+            <h3>Pages <span>{order.length}</span>
+              <button className="ghost icon-only" autoFocus={compact} aria-label="Close pages" onClick={() => setShowPages(false)}><Icon name="close" /></button>
+            </h3>
             {order.map((o, k) => (
               <Thumb
                 key={o.i}
@@ -1212,7 +1305,7 @@ export default function App() {
           </nav>
         )}
 
-        <main ref={mainRef} onScroll={onScroll}>
+        <main inert={modalPanel} ref={mainRef} onScroll={onScroll}>
           {order.map((o, k) => {
             const p = pages[o.i];
             const own = (x) => x.pageIndex === o.i;
@@ -1258,44 +1351,50 @@ export default function App() {
           })}
           {!pages.length && (
             <div className={`drop${dragging ? " over" : ""}`}>
-              <Icon name="file" />
+              <section className="intro">
+                <img src={workspaceArt} alt="" />
+                <div>
+                  <h1>Edit your PDF</h1>
+                  <p>{native ? "Choose one from Files, or share a PDF to PDF Owner from another app." : compact ? "Choose a file to edit, sign or highlight." : "Drop a file here or choose a PDF to get started."}</p>
+                  <div className="open-actions">
+                    <button className="primary" onClick={() => chooseFile()}><Icon name="open" /> Choose PDF <kbd>{key("O")}</kbd></button>
+                    {!resume && <button className="sample" onClick={openSample}>Try a sample <Icon name="arrow" /></button>}
+                  </div>
+                </div>
+              </section>
+              {status && <p className="note" role="status">{status}</p>}
               {resume && (
-                <div className="notice resume">
-                  <span>Continue editing <b>{resume.name}</b>?</span>
-                  <button className="primary" onClick={() => load(resume.bytes, resume.name, resume.now)}>Continue</button>
+                <div className="resume">
+                  <Icon name="pages" /><span>Continue editing<b>{resume.name}</b></span>
+                  <button className="primary" onClick={() => load(resume.bytes.slice(), resume.name, resume.now)}>Continue</button>
                   <button onClick={() => { setResume(null); clearSession(); }}>Discard</button>
                 </div>
               )}
-              <h2>Open a PDF to start editing</h2>
-              <p>
-                {native
-                  ? "Choose one from Files, or share a PDF to PDF Owner from Mail or another app."
-                  : "Drop a file anywhere in this window, or choose one from your computer."}
-              </p>
-              <button className="primary" onClick={() => fileRef.current.click()}>
-                Choose PDF <kbd>{key("O")}</kbd>
-              </button>
-              <ul>
-                <li><Icon name="text" /> Change text right on the page, scanned pages included</li>
-                <li><Icon name="redact" /> Redact text so it is removed from the file, not just covered</li>
-                {"showDirectoryPicker" in window && <li><Icon name="folder" /> Find and replace across a whole folder of PDFs</li>}
-              </ul>
-              {status && <p className="note">{status}</p>}
-              <p className="legal">
-                Your files never leave this device. <a href="privacy.html" target="_blank" rel="noreferrer">Privacy</a>
-                {" · "}
-                <a href="terms.html" target="_blank" rel="noreferrer">Terms</a>
-              </p>
+              <h2>Quick tools</h2>
+              <div className="quick">
+                {[
+                  ["sign", "Sign", "Draw or type a signature"],
+                  ["addtext", "Add text", "Fill in a document"],
+                  ["highlight", "Highlight", "Mark important details"],
+                  ["redact", "Redact", "Remove sensitive data"],
+                ].map(([id, title, detail]) => (
+                  <button key={id} className={`quick-${id}`} onClick={() => chooseFile(id)}>
+                    <span><Icon name={id} /></span><Icon name="arrow" />
+                    <b>{title}</b><small>{detail}</small>
+                  </button>
+                ))}
+              </div>
+              <p className="legal"><a href="privacy.html" target="_blank" rel="noreferrer">Privacy</a> · <a href="terms.html" target="_blank" rel="noreferrer">Terms</a></p>
             </div>
           )}
         </main>
 
-        {pages.length > 0 && (
-          <aside className={`panel${sheet ? " open" : ""}`}>
+        {hasPages && sheet && (
+          <aside className="panel" aria-label="Find, replace and download options">
             <section>
               <h3>
                 Find and replace
-                <button className="ghost icon-only sheet-close" onClick={() => setSheet(false)} aria-label="Close">
+                <button className="ghost icon-only sheet-close" autoFocus={compact} onClick={() => setSheet(false)} aria-label="Close">
                   <Icon name="close" />
                 </button>
               </h3>
@@ -1369,7 +1468,7 @@ export default function App() {
                 <h3>Whole folder</h3>
                 <p className="sub">
                   Run Find and replace, or redaction, on every PDF in a folder. Changed copies go to a
-                  subfolder; the originals stay as they are.
+                  subfolder. The originals stay as they are.
                 </p>
                 <div className="row">
                   <button onClick={() => folderRun("replace")} disabled={!find}>
@@ -1413,9 +1512,11 @@ export default function App() {
 
       {pages.length > 0 && (
         <footer className="status">
-          <span className="msg" role="status">{status}</span>
+          <span className={`msg${mode === "redact" ? " danger" : ""}`} role="status">
+            {status || (!compact && (image ? "Use the size buttons for small adjustments. Select Done to finish." : tool.hint))}
+          </span>
           <span className="where">Page {current} of {order.length}</span>
-          <span>
+          <span className="change-count">
             {!changes ? "No changes" : unsaved ? `${changes} change${changes > 1 ? "s" : ""} not downloaded` : "All changes downloaded"}
           </span>
         </footer>
@@ -1440,6 +1541,13 @@ export default function App() {
 
 // 16px line icons.
 const PATHS = {
+  pages: "M8 3h9l4 4v11H8zM17 3v5h4M3 7v14h13",
+  arrow: "M4 12h16m-6-6 6 6-6 6",
+  shield: "M12 3 4 6v5q0 6 8 10 8-4 8-10V6zM8.5 12l2 2 5-5",
+  fit: "M3 5v14M21 5v14M6 12h12M9 9l-3 3 3 3m6-6 3 3-3 3",
+  trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
+  more: "M4 11a1 1 0 1 1 0 2 1 1 0 0 1 0-2m8 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2m8 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2",
+  spark: "M10 3Q10 12 2 13Q10 13 10 22Q11 13 19 13Q11 12 10 3ZM19 2v6m-3-3h6",
   open: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   download: "M12 4v11M7 10l5 5 5-5M5 20h14",
