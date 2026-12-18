@@ -145,7 +145,7 @@ function markedWatermark(operands, resources) {
 }
 
 function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
-  const { ctm0 = ID, onGlyph, drop, onImage, dropImage, onPath, dropMarked, onMarked, extraCuts, inWm = false } = opts;
+  const { ctm0 = ID, onGlyph, drop, onImage, onInline, dropImage, onPath, dropMarked, onMarked, extraCuts, inWm = false } = opts;
   const toks = tokenize(bytes);
   const cuts = extraCuts?.(bytes) ?? []; // { start, end, src }
   const marks = []; // open BMC/BDC spans: { start, wm }
@@ -186,7 +186,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
   const show = (tok, kind, elems, start, lead) => {
     const m = metrics(gs.font);
     const step = m?.twoByte ? 2 : 1;
-    const style = (onGlyph || drop) && styleOf(fontDict(resources, gs.font), gs.size, mul(tm, gs.ctm));
+    const style = (onGlyph || drop) && { ...styleOf(fontDict(resources, gs.font), gs.size, mul(tm, gs.ctm)), faint: gs.lum >= 0.55 || gs.ca < 1 };
     const all = !!(drop && m && style && drop(style));
     const out = []; // strings (byte arrays) and numbers, the new TJ array
     let changed = false;
@@ -272,12 +272,14 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
       case "sc":
       case "scn": {
         const v = operands.filter((o) => o.t === "num").map((o) => o.v);
-        gs.fill = `${v.join(" ")} ${tk.v}`;
+        const pat = operands.find((o) => o.t === "name")?.v;
+        gs.fill = `${v.join(" ")}${pat ? ` /${pat}` : ""} ${tk.v}`;
+        gs.pattern = !!pat;
         gs.lum = v.length === 1 ? v[0] : v.length === 3 ? 0.3 * v[0] + 0.59 * v[1] + 0.11 * v[2] : v.length === 4 ? (1 - v[3]) * (1 - (0.3 * v[0] + 0.59 * v[1] + 0.11 * v[2])) : 0;
         break;
       }
       case "cs":
-        [gs.fill, gs.lum] = [`${operands[0]?.v} cs`, 0];
+        [gs.fill, gs.lum, gs.pattern] = [`${operands[0]?.v} cs`, 0, false];
         break;
       case "gs": {
         const eg = resources?.lookupMaybe?.(PDFName.of("ExtGState"), PDFDict)?.lookupMaybe(PDFName.of(operands[0]?.v ?? ""), PDFDict);
@@ -319,7 +321,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
           const xs = path.pts.map((q) => q[0]);
           const ys = path.pts.map((q) => q[1]);
           const box = { left: Math.min(...xs), right: Math.max(...xs), bottom: Math.min(...ys), top: Math.max(...ys) };
-          onPath?.({ start: path.start, end: tk.e, box, curvy: path.curvy, rect: path.rect, key: `${gs.fill}|${gs.ca}`, lum: gs.lum, ca: gs.ca, seq }, bytes);
+          onPath?.({ start: path.start, end: tk.e, box, curvy: path.curvy, rect: path.rect, key: `${gs.fill}|${gs.ca}`, lum: gs.lum, ca: gs.ca, pattern: !!gs.pattern, seq }, bytes);
         }
         path = null;
         break;
@@ -425,7 +427,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
           area = mapRect(ctm, x0, y0, x1, y1);
         } else if (sub !== "/Image") break;
         else {
-          onImage?.(xo, area);
+          onImage?.(xo, area, gs.ca);
           if (dropImage?.(xo)) {
             cuts.push({ start: operands[operands.length - 1].s, end: tk.e, src: "" });
             break;
@@ -444,6 +446,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
         break;
       case "ID": {
         const end = skipInlineImage(bytes, tk.e);
+        if (inlineStart >= 0) onInline?.({ start: inlineStart, end }, mapRect(gs.ctm, 0, 0, 1, 1), bytes);
         if (inlineStart >= 0 && hitsOf(mapRect(gs.ctm, 0, 0, 1, 1)).length)
           cuts.push({ start: inlineStart, end, src: "" }); // the whole image goes
         inlineStart = -1;
@@ -921,19 +924,23 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
   // one a PDF tool tagged as a watermark goes first, wherever the click was
   const tagged = removeTagged(doc, fontCache, false, cut);
   if (tagged) return tagged;
+  // a stamp or text box laid on top of the page
+  const note = removeAnnots(doc, pageIndex, x, y);
+  if (note) return note;
   let pick = null;
   let best = Infinity;
   const paths = new Map(); // stream bytes -> the shapes it draws, in order
   let shape = null; // the last faint shape drawn under the point
   let logo = null; // the last picture drawn under the point, smaller than the page
+  let inline = null; // the same, for a picture written into the content itself
   const { width: pw, height: ph } = page.getMediaBox();
   eachStream(page, fontCache, {
     drop: () => false, // cuts nothing; makes the walk go into forms
     every: true, // a click on any copy of a tiled form
     onGlyph(c, b, style) {
       if (/\s/.test(c) || x < b.left || x > b.right || y < b.bottom || y > b.top) return;
-      // a slanted glyph beats level body text it crosses; then the smallest box wins
-      const d = (b.right - b.left) * (b.top - b.bottom) + (slanted(style.angle) ? 0 : 1e9);
+      // a slanted glyph beats faint level text, which beats dark; then the smallest box wins
+      const d = (b.right - b.left) * (b.top - b.bottom) + (slanted(style.angle) ? 0 : style.faint ? 1e6 : 1e9);
       if (d < best) [best, pick] = [d, style];
     },
     onImage(xo, a) {
@@ -942,30 +949,41 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
       const scan = (a.right - a.left) * (a.top - a.bottom) > 0.8 * pw * ph && !xo.dict.has(PDFName.of("SMask"));
       if (!scan && a.left <= x && x <= a.right && a.bottom <= y && y <= a.top) logo = xo;
     },
+    onInline(span, a, bytes) {
+      const scan = (a.right - a.left) * (a.top - a.bottom) > 0.8 * pw * ph;
+      if (!scan && a.left <= x && x <= a.right && a.bottom <= y && y <= a.top) inline = bytes.subarray(span.start, span.end);
+    },
     onPath(p, bytes) {
       if (!paths.has(bytes)) paths.set(bytes, []);
       paths.get(bytes).push(p);
       const b = p.box;
       // a watermark is see-through or light; dark shapes are the letter's own
-      if ((p.ca < 1 || p.lum >= 0.55) && b.left - 2 <= x && x <= b.right + 2 && b.bottom - 2 <= y && y <= b.top + 2) shape = { p, bytes };
+      if ((p.ca < 1 || p.lum >= 0.55 || p.pattern) && b.left - 2 <= x && x <= b.right + 2 && b.bottom - 2 <= y && y <= b.top + 2) shape = { p, bytes };
     },
   });
-  // slanted text beats a picture; level text is the letter itself, never a watermark
-  if (pick && !slanted(pick.angle)) pick = null;
-  if (logo && !pick) return removeImage(doc, logo, fontCache);
-  if (shape && !pick) return removeShapes(doc, shape, paths.get(shape.bytes), fontCache);
+  // slanted text beats a picture or shape, which beat faint level text; dark
+  // level text is the letter itself, never a watermark
+  if (pick && !slanted(pick.angle) && !pick.faint) pick = null;
+  const level = pick && !slanted(pick.angle);
+  if (!pick || level) {
+    if (logo) return removeImage(doc, logo, fontCache);
+    if (shape && (shape.p.curvy || shape.p.pattern)) return removeShapes(doc, shape, paths.get(shape.bytes), fontCache);
+    if (inline) return cutEverywhere(doc, fontCache, inline);
+  }
   if (!pick) return 0;
+  // faint level text goes with its look-alikes, never with dark text of that font and size
+  const match = (s) => sameStyle(s, pick) && (!level || s.faint);
   // before any stream changes: a form drawn on several pages is cut only once
   if (cut)
     doc.getPages().forEach((p, i) =>
       eachStream(p, fontCache, {
         drop: () => false,
         every: true, // a form tiled several times on a page: every copy's boxes
-        onGlyph: (c, b, s) => sameStyle(s, pick) && (cut[i] ??= []).push({ ...b, size: s.size, angle: s.angle }),
+        onGlyph: (c, b, s) => match(s) && (cut[i] ??= []).push({ ...b, size: s.size, angle: s.angle }),
       }),
     );
   let removed = 0;
-  rewriteAll(doc, fontCache, { drop: (style) => sameStyle(style, pick) && ++removed > 0 });
+  rewriteAll(doc, fontCache, { drop: (style) => match(style) && ++removed > 0 });
   return removed;
 }
 
@@ -1017,13 +1035,16 @@ export function removeTagged(doc, fontCache = new Map(), dry = false, cut = null
 // wherever the same run appears. The click has to land on a curved or
 // slanted shape, and plain rectangles (table rules, cell shading) never join.
 function removeShapes(doc, { p, bytes }, list, fontCache) {
-  if (!p.curvy) return 0;
   let [i, j] = [list.indexOf(p), list.indexOf(p)];
   const same = (a, b) => !a.rect && a.key === b.key && Math.abs(a.seq - b.seq) === 1;
   while (i > 0 && same(list[i - 1], list[i])) i--;
   while (j < list.length - 1 && same(list[j + 1], list[j])) j++;
   const run = list.slice(i, j + 1);
-  const needle = bytes.subarray(run[0].start, run.at(-1).end);
+  return cutEverywhere(doc, fontCache, bytes.subarray(run[0].start, run.at(-1).end));
+}
+
+// Cuts every copy of the content bytes `needle` from every page and form.
+function cutEverywhere(doc, fontCache, needle) {
   let removed = 0;
   rewriteAll(doc, fontCache, {
     extraCuts(b) {
@@ -1034,6 +1055,71 @@ function removeShapes(doc, { p, bytes }, list, fontCache) {
     },
   });
   return removed;
+}
+
+// A stamp or text-box annotation under the point, and every one like it (same
+// kind, place and text) on every page.
+const NOTE_KINDS = ["/Stamp", "/FreeText"];
+function removeAnnots(doc, pageIndex, x, y) {
+  const look = (r) => doc.context.lookup(r);
+  const kind = (a) => (a instanceof PDFDict ? a.get(PDFName.of("Subtype"))?.toString() : null);
+  const rect = (a) => (a.lookup(PDFName.of("Rect"))?.asArray?.() ?? []).map((v) => v.asNumber?.() ?? 0);
+  const sig = (a) => {
+    const t = a.lookup(PDFName.of("Contents"));
+    return `${kind(a)}|${rect(a).map(Math.round).join()}|${t?.decodeText?.() ?? ""}`;
+  };
+  const annots = doc.getPages()[pageIndex]?.node.lookup(PDFName.of("Annots"));
+  if (!(annots instanceof PDFArray)) return 0;
+  const hit = annots.asArray().map(look).findLast((a) => {
+    if (!NOTE_KINDS.includes(kind(a))) return false;
+    const [x0, y0, x1, y1] = rect(a);
+    return Math.min(x0, x1) <= x && x <= Math.max(x0, x1) && Math.min(y0, y1) <= y && y <= Math.max(y0, y1);
+  });
+  if (!hit) return 0;
+  const want = sig(hit);
+  let n = 0;
+  for (const p of doc.getPages()) {
+    const list = p.node.lookup(PDFName.of("Annots"));
+    if (!(list instanceof PDFArray)) continue;
+    const keep = list.asArray().filter((r) => !(NOTE_KINDS.includes(kind(look(r))) && sig(look(r)) === want));
+    n += list.size() - keep.length;
+    if (keep.length < list.size()) p.node.set(PDFName.of("Annots"), doc.context.obj(keep));
+  }
+  return n;
+}
+
+/**
+ * A picture that looks laid over the pages as a watermark, for the banner:
+ * drawn see-through (or a see-through picture covering over 15% of the page),
+ * on at least two pages, or on the only page. Returns { pages, pageIndex, x,
+ * y } (a point on it, for removeWatermark) or null. Small see-through logos in
+ * a letterhead don't count.
+ */
+export function findPictureMark(doc) {
+  const fontCache = new Map();
+  const found = new Map(); // picture -> { pages, pageIndex, x, y }
+  const keyOf = (xo) => {
+    let h = 2166136261;
+    for (let k = 0; k < xo.contents.length; k += 1 + (xo.contents.length >> 16)) h = Math.imul(h ^ xo.contents[k], 16777619);
+    return `${xo.contents.length}:${h}`;
+  };
+  doc.getPages().forEach((p, i) => {
+    const { width: pw, height: ph } = p.getMediaBox();
+    eachStream(p, fontCache, {
+      drop: () => false,
+      onImage(xo, a, ca) {
+        const share = ((a.right - a.left) * (a.top - a.bottom)) / (pw * ph);
+        const clear = xo.dict.has(PDFName.of("SMask"));
+        if (!(ca < 1 || (clear && share > 0.15)) || (share > 0.8 && !clear && ca >= 1)) return;
+        const key = keyOf(xo);
+        if (!found.has(key)) found.set(key, { pages: new Set(), pageIndex: i, x: (a.left + a.right) / 2, y: (a.bottom + a.top) / 2 });
+        found.get(key).pages.add(i);
+      },
+    });
+  });
+  const best = [...found.values()].sort((a, b) => b.pages.size - a.pages.size)[0];
+  if (!best || (best.pages.size < 2 && doc.getPageCount() > 1)) return null;
+  return { pages: best.pages.size, pageIndex: best.pageIndex, x: best.x, y: best.y };
 }
 const indexOf = (hay, needle, from) => {
   outer: for (let k = from; k <= hay.length - needle.length; k++) {
