@@ -16,7 +16,7 @@ import { encryptPdf } from "./encrypt";
 import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
-import { cleanImageMarks, findText, findWatermark, redact, removeWatermark, scrubStrings, wipedBy } from "./redact";
+import { cleanImageMarks, findText, findWatermark, redact, removeTagged, removeWatermark, scrubStrings, wipedBy } from "./redact";
 import { blackenJpeg, rgbaJpeg } from "./jpeg";
 import { savePdf } from "./pdf";
 import { countMatches, replaceMatches } from "./text";
@@ -377,6 +377,18 @@ export default function App() {
   const textOf = useCallback((it) => edits[it.id] ?? it.str, [edits]);
   // gone once removed (its text leaves allItems), back on Undo
   const mark = useMemo(() => findWatermark(allItems), [allItems]);
+  // watermarks a PDF tool tagged as such (layers, artifacts, annotations): a
+  // click anywhere removes them, so the banner offers them too
+  const [tagged, setTagged] = useState(0);
+  useEffect(() => {
+    if (!docId) return;
+    let live = true;
+    PDFDocument.load(original.current)
+      .then((d) => live && setTagged(removeTagged(d, undefined, true)))
+      .catch(() => live && setTagged(0));
+    return () => void (live = false);
+  }, [docId, pages.length]);
+  const taggedLeft = tagged > 0 && !watermarks.some((w) => !w.image);
   // scanned pages whose picture carries a watermark, not yet cleaned
   const imageMarked = pages.filter((p) => p.marked && !watermarks.some((w) => w.image && w.pageIndex === p.num - 1)).map((p) => p.num - 1);
   // a tap on the page must not open a slanted watermark copy for editing;
@@ -1254,17 +1266,19 @@ export default function App() {
         </dialog>
       )}
       {hasPages && !mode && !image &&
-          (mark || imageMarked.length > 0) && skipMark !== docId && (
+          (mark || taggedLeft || imageMarked.length > 0) && skipMark !== docId && (
             <div className="notice" inert={modalPanel}>
               <Icon name="watermark" />
               <span>
                 {mark ? (
                   <>Watermark found: <b>“{mark.text}”</b> on {mark.pages} page{mark.pages === 1 ? "" : "s"}</>
+                ) : taggedLeft ? (
+                  <>Watermark found in this file</>
                 ) : (
                   <>Watermark found in the scanned image of {imageMarked.length} page{imageMarked.length === 1 ? "" : "s"}</>
                 )}
               </span>
-              <button className="primary" onClick={() => (mark ? pickWatermark(mark.pageIndex, mark.x, mark.y) : removeImageMarks(imageMarked))}>
+              <button className="primary" onClick={() => (mark ? pickWatermark(mark.pageIndex, mark.x, mark.y) : taggedLeft ? pickWatermark(0, 0, 0) : removeImageMarks(imageMarked))}>
                 Remove it
               </button>
               <button className="ghost icon-only" onClick={() => setSkipMark(docId)} aria-label="Dismiss">

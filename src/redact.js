@@ -114,13 +114,47 @@ function metricsOf(dict) {
 // onGlyph(char, box, style), if given, sees every glyph it can place, in user
 // space of the stream (ctm0 maps that to the page). style describes the text
 // run it is in; drop(style) -> true cuts that whole run, and queues every form.
-function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, drop, onImage, dropImage } = {}) {
+const DRAWS = new Set(["Tj", "TJ", "'", '"', "Do", "ID", "sh", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"]);
+
+// Whether a dictionary marks a watermark the way PDF tools write one: an
+// artifact of subtype Watermark, a layer (OCG) named like one, a membership
+// dict (OCMD) of such layers, or Acrobat's "Add Watermark" form.
+function watermarkDict(d, depth = 0) {
+  if (!(d instanceof PDFDict) || depth > 3) return false;
+  const name = (k) => d.get(PDFName.of(k))?.toString();
+  if (name("Subtype") === "/Watermark") return true;
+  const label = d.lookup(PDFName.of("Name"));
+  if (name("Type") === "/OCG" && (label instanceof PDFString || label instanceof PDFHexString) && /watermark/i.test(label.decodeText())) return true;
+  const ocgs = d.lookup(PDFName.of("OCGs"));
+  if (ocgs instanceof PDFArray) return ocgs.asArray().some((r) => watermarkDict(d.context.lookup(r), depth + 1));
+  return watermarkDict(ocgs, depth + 1);
+}
+function watermarkObject(dict) {
+  if (watermarkDict(dict.lookup(PDFName.of("OC")))) return true;
+  const piece = dict.lookup(PDFName.of("PieceInfo"));
+  const compound = piece instanceof PDFDict && piece.lookup(PDFName.of("ADBE_CompoundType"));
+  return compound instanceof PDFDict && compound.get(PDFName.of("Private"))?.toString() === "/Watermark";
+}
+// a BDC's operands: its tag, then an inline dict or a name in /Properties
+function markedWatermark(operands, resources) {
+  const rest = operands.slice(1);
+  if (rest[0]?.t === "<<") return rest.some((o, k) => o.v === "Subtype" && rest[k + 1]?.v === "Watermark");
+  if (rest[0]?.t !== "name") return false;
+  const props = resources?.lookupMaybe?.(PDFName.of("Properties"), PDFDict);
+  return watermarkDict(props?.lookup(PDFName.of(rest[0].v)));
+}
+
+function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
+  const { ctm0 = ID, onGlyph, drop, onImage, dropImage, onPath, dropMarked, onMarked, extraCuts, inWm = false } = opts;
   const toks = tokenize(bytes);
-  const cuts = []; // { start, end, src }
+  const cuts = extraCuts?.(bytes) ?? []; // { start, end, src }
+  const marks = []; // open BMC/BDC spans: { start, wm }
+  let path = null; // the path being built: { start, pts, curvy, clip }
+  let seq = 0; // things drawn so far, so shapes drawn back to back can be told
   const failed = new Set();
   const fail = (hits) => hits.forEach((b) => failed.add(b.id));
 
-  let gs = { ctm: ctm0, font: null, size: 0, tc: 0, tw: 0, th: 1, tl: 0, rise: 0 };
+  let gs = { ctm: ctm0, font: null, size: 0, tc: 0, tw: 0, th: 1, tl: 0, rise: 0, fill: "0 g", lum: 0, ca: 1 };
   const stack = [];
   let tm = ID;
   let tlm = ID;
@@ -192,7 +226,7 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, dr
         const adv = ((w / 1000) * gs.size + gs.tc + space) * gs.th;
         // a zero-width glyph (an accent) still draws ink around its origin
         const reach = Math.abs(ink) < 0.05 * gs.size ? 0.3 * gs.size * gs.th : ink;
-        if (onGlyph && !lost && gs.size) onGlyph(m.char(code) ?? "\uFFFD", glyphBox(ink), style);
+        if (onGlyph && !lost && gs.size) onGlyph(m.char(code) ?? "\uFFFD", glyphBox(ink), style, inWm || marks.some((o) => o.wm));
         if (all || (!lost && gs.size && hitsOf(glyphBox(reach)).length)) {
           if (run.length) push(Uint8Array.from(run));
           run = [];
@@ -230,7 +264,77 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, dr
       continue;
     }
     const n = (k) => operands[operands.length - k]?.v ?? 0;
+    if (DRAWS.has(tk.v)) seq++;
     switch (tk.v) {
+      case "g":
+      case "rg":
+      case "k":
+      case "sc":
+      case "scn": {
+        const v = operands.filter((o) => o.t === "num").map((o) => o.v);
+        gs.fill = `${v.join(" ")} ${tk.v}`;
+        gs.lum = v.length === 1 ? v[0] : v.length === 3 ? 0.3 * v[0] + 0.59 * v[1] + 0.11 * v[2] : v.length === 4 ? (1 - v[3]) * (1 - (0.3 * v[0] + 0.59 * v[1] + 0.11 * v[2])) : 0;
+        break;
+      }
+      case "cs":
+        [gs.fill, gs.lum] = [`${operands[0]?.v} cs`, 0];
+        break;
+      case "gs": {
+        const eg = resources?.lookupMaybe?.(PDFName.of("ExtGState"), PDFDict)?.lookupMaybe(PDFName.of(operands[0]?.v ?? ""), PDFDict);
+        const ca = eg?.lookupMaybe(PDFName.of("ca"), PDFNumber)?.asNumber();
+        if (ca != null) gs.ca = ca;
+        break;
+      }
+      case "m":
+      case "l":
+      case "c":
+      case "v":
+      case "y":
+      case "re": {
+        path ??= { start: operands[0]?.s ?? tk.s, pts: [], curvy: false, clip: false, rect: true };
+        if (tk.v !== "re") path.rect = false;
+        const v = operands.map((o) => o.v ?? 0);
+        const pts = tk.v === "re" ? [[v[0], v[1]], [v[0] + v[2], v[1] + v[3]]] : v.reduce((a, x, k) => (k % 2 ? a : [...a, [x, v[k + 1]]]), []);
+        const at = pts.map(([x, y]) => [x * gs.ctm[0] + y * gs.ctm[2] + gs.ctm[4], x * gs.ctm[1] + y * gs.ctm[3] + gs.ctm[5]]);
+        const last = path.pts.at(-1);
+        if ("cvy".includes(tk.v) || (tk.v === "l" && last && Math.abs(at[0][0] - last[0]) > 0.5 && Math.abs(at[0][1] - last[1]) > 0.5)) path.curvy = true;
+        path.pts.push(...at);
+        break;
+      }
+      case "W":
+      case "W*":
+        if (path) path.clip = true;
+        break;
+      case "S":
+      case "s":
+      case "f":
+      case "F":
+      case "f*":
+      case "B":
+      case "B*":
+      case "b":
+      case "b*":
+      case "n":
+        if (path && tk.v !== "n" && !path.clip && path.pts.length) {
+          const xs = path.pts.map((q) => q[0]);
+          const ys = path.pts.map((q) => q[1]);
+          const box = { left: Math.min(...xs), right: Math.max(...xs), bottom: Math.min(...ys), top: Math.max(...ys) };
+          onPath?.({ start: path.start, end: tk.e, box, curvy: path.curvy, rect: path.rect, key: `${gs.fill}|${gs.ca}`, lum: gs.lum, ca: gs.ca, seq }, bytes);
+        }
+        path = null;
+        break;
+      case "BMC":
+      case "BDC":
+        marks.push({ start: operands[0]?.s ?? tk.s, wm: !!dropMarked && tk.v === "BDC" && markedWatermark(operands, resources) });
+        break;
+      case "EMC": {
+        const m = marks.pop();
+        if (m?.wm && !marks.some((o) => o.wm)) {
+          cuts.push({ start: m.start, end: tk.e, src: "" });
+          onMarked?.();
+        }
+        break;
+      }
       case "q":
         stack.push(gs);
         gs = { ...gs };
@@ -305,6 +409,12 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, dr
         const xo = ref instanceof PDFRef ? xobjs.context.lookup(ref) : null;
         if (!(xo instanceof PDFRawStream)) break;
         const sub = xo.dict.get(PDFName.of("Subtype"))?.toString();
+        const wmForm = dropMarked && watermarkObject(xo.dict);
+        if (wmForm) {
+          cuts.push({ start: operands[operands.length - 1].s, end: tk.e, src: "" });
+          onMarked?.();
+          if (sub !== "/Form" || !onGlyph) break; // walked on only to list its letters
+        }
         let ctm = gs.ctm;
         let area = mapRect(ctm, 0, 0, 1, 1);
         if (sub === "/Form") {
@@ -326,7 +436,7 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, dr
         if (!hits.length || !back) break;
         // the boxes in the XObject's own space
         const local = hits.map((b) => ({ ...mapRect(back, b.left, b.bottom, b.right, b.top), id: b.id }));
-        todo.add(ref, xo, sub, local, xo.dict.lookupMaybe(PDFName.of("Resources"), PDFDict) ?? resources, ctm);
+        todo.add(ref, xo, sub, local, xo.dict.lookupMaybe(PDFName.of("Resources"), PDFDict) ?? resources, ctm, wmForm || inWm || marks.some((o) => o.wm));
         break;
       }
       case "BI":
@@ -349,6 +459,7 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, dr
   const parts = [];
   let at = 0;
   for (const c of cuts) {
+    if (c.start < at) continue; // inside a span already cut (a watermark's marked content)
     parts.push(bytes.subarray(at, c.start), Uint8Array.from(c.src, (ch) => ch.charCodeAt(0)));
     at = c.end;
   }
@@ -770,7 +881,7 @@ function eachStream(page, fontCache, opts, boxes = []) {
   const ctx = page.node.context;
   const forms = [];
   let up = null; // the form being walked: the parent of forms it draws
-  const todo = { add: (ref, xo, sub, local, res, ctm) => sub === "/Form" && forms.push({ ref, xo, res, ctm, up }) };
+  const todo = { add: (ref, xo, sub, local, res, ctm, wm) => sub === "/Form" && forms.push({ ref, xo, res, ctm, up, wm }) };
   const contents = page.node.Contents();
   const list = contents instanceof PDFArray ? contents.asArray() : [page.node.get(PDFName.of("Contents"))];
   const joined = join(list.map((ref) => ctx.lookup(ref)).filter((st) => st instanceof PDFRawStream).map((st) => decodePDFRawStream(st).decode()));
@@ -785,7 +896,7 @@ function eachStream(page, fontCache, opts, boxes = []) {
     } else if (seen.has(f.xo)) continue;
     seen.add(f.xo);
     up = f;
-    out.push({ form: f, ...walk(decodePDFRawStream(f.xo).decode(), f.res, boxes, todo, fontCache, { ...opts, ctm0: f.ctm }) });
+    out.push({ form: f, ...walk(decodePDFRawStream(f.xo).decode(), f.res, boxes, todo, fontCache, { ...opts, ctm0: f.ctm, inWm: !!f.wm }) });
   }
   return out;
 }
@@ -799,16 +910,21 @@ function eachStream(page, fontCache, opts, boxes = []) {
  * or pictures removed (0 if there is no watermark at the point). If `cut` (an array) is given, cut[pageIndex] gets the
  * glyph boxes of every removed run, { left, bottom, right, top, size, angle },
  * for wipedBy() to tell which extracted text items went with them.
- * ponytail: a mark drawn as vector outlines stays; one baked into a scan is
- * cleanImageMarks' job.
+ * Before all that, any watermark a PDF tool tagged as one goes (removeTagged);
+ * after, a faint shape under the point and its run (removeShapes).
+ * ponytail: one baked into a scan is cleanImageMarks' job.
  */
 export function removeWatermark(doc, pageIndex, x, y, cut) {
-  const ctx = doc.context;
   const fontCache = new Map();
   const page = doc.getPages()[pageIndex];
   if (!page) return 0;
+  // one a PDF tool tagged as a watermark goes first, wherever the click was
+  const tagged = removeTagged(doc, fontCache, false, cut);
+  if (tagged) return tagged;
   let pick = null;
   let best = Infinity;
+  const paths = new Map(); // stream bytes -> the shapes it draws, in order
+  let shape = null; // the last faint shape drawn under the point
   let logo = null; // the last picture drawn under the point, smaller than the page
   const { width: pw, height: ph } = page.getMediaBox();
   eachStream(page, fontCache, {
@@ -826,10 +942,18 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
       const scan = (a.right - a.left) * (a.top - a.bottom) > 0.8 * pw * ph && !xo.dict.has(PDFName.of("SMask"));
       if (!scan && a.left <= x && x <= a.right && a.bottom <= y && y <= a.top) logo = xo;
     },
+    onPath(p, bytes) {
+      if (!paths.has(bytes)) paths.set(bytes, []);
+      paths.get(bytes).push(p);
+      const b = p.box;
+      // a watermark is see-through or light; dark shapes are the letter's own
+      if ((p.ca < 1 || p.lum >= 0.55) && b.left - 2 <= x && x <= b.right + 2 && b.bottom - 2 <= y && y <= b.top + 2) shape = { p, bytes };
+    },
   });
   // slanted text beats a picture; level text is the letter itself, never a watermark
   if (pick && !slanted(pick.angle)) pick = null;
   if (logo && !pick) return removeImage(doc, logo, fontCache);
+  if (shape && !pick) return removeShapes(doc, shape, paths.get(shape.bytes), fontCache);
   if (!pick) return 0;
   // before any stream changes: a form drawn on several pages is cut only once
   if (cut)
@@ -841,29 +965,90 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
       }),
     );
   let removed = 0;
-  const drop = (style) => sameStyle(style, pick) && ++removed > 0;
+  rewriteAll(doc, fontCache, { drop: (style) => sameStyle(style, pick) && ++removed > 0 });
+  return removed;
+}
+
+// Walks every page and form with `opts` and stores the streams that changed.
+function rewriteAll(doc, fontCache, opts) {
+  const ctx = doc.context;
   for (const p of doc.getPages())
-    for (const r of eachStream(p, fontCache, { drop })) {
+    for (const r of eachStream(p, fontCache, { drop: () => false, ...opts })) {
       if (!r.bytes) continue;
       if (r.page) r.page.node.set(PDFName.of("Contents"), ctx.register(ctx.flateStream(r.bytes)));
       else rewriteForm(ctx, r.form.ref, r.form.xo, r.bytes);
     }
+}
+
+/**
+ * Watermarks a PDF tool tagged as such, on every page: annotations of subtype
+ * Watermark, marked content (an artifact of subtype Watermark, or a layer
+ * named like one) and forms or pictures in such a layer or made by Acrobat's
+ * Add Watermark. Removes them unless `dry`; returns how many there are.
+ * `cut`, as for removeWatermark, gets the boxes of their letters.
+ */
+export function removeTagged(doc, fontCache = new Map(), dry = false, cut = null) {
+  let n = 0;
+  // the letters going with them, for wipedBy() to hide from the text layer
+  if (cut && !dry)
+    doc.getPages().forEach((p, i) =>
+      eachStream(p, fontCache, {
+        drop: () => false,
+        every: true,
+        dropMarked: true,
+        onGlyph: (c, b, s, wm) => wm && !/\s/.test(c) && (cut[i] ??= []).push({ ...b, size: s.size, angle: s.angle }),
+      }),
+    );
+  for (const p of doc.getPages()) {
+    const annots = p.node.lookup(PDFName.of("Annots"));
+    if (!(annots instanceof PDFArray)) continue;
+    const keep = annots.asArray().filter((r) => doc.context.lookup(r)?.get?.(PDFName.of("Subtype"))?.toString() !== "/Watermark");
+    n += annots.size() - keep.length;
+    if (!dry && keep.length < annots.size()) p.node.set(PDFName.of("Annots"), doc.context.obj(keep));
+  }
+  const opts = { dropMarked: true, onMarked: () => n++ };
+  if (dry) for (const p of doc.getPages()) eachStream(p, fontCache, { drop: () => false, ...opts });
+  else rewriteAll(doc, fontCache, opts);
+  return n;
+}
+
+// A watermark drawn as shapes (a logo or outlined word): the run of shapes
+// drawn back to back in the same colour and opacity as the one clicked, cut
+// wherever the same run appears. The click has to land on a curved or
+// slanted shape, and plain rectangles (table rules, cell shading) never join.
+function removeShapes(doc, { p, bytes }, list, fontCache) {
+  if (!p.curvy) return 0;
+  let [i, j] = [list.indexOf(p), list.indexOf(p)];
+  const same = (a, b) => !a.rect && a.key === b.key && Math.abs(a.seq - b.seq) === 1;
+  while (i > 0 && same(list[i - 1], list[i])) i--;
+  while (j < list.length - 1 && same(list[j + 1], list[j])) j++;
+  const run = list.slice(i, j + 1);
+  const needle = bytes.subarray(run[0].start, run.at(-1).end);
+  let removed = 0;
+  rewriteAll(doc, fontCache, {
+    extraCuts(b) {
+      const found = [];
+      for (let k = indexOf(b, needle, 0); k >= 0; k = indexOf(b, needle, k + needle.length)) found.push({ start: k, end: k + needle.length, src: "" });
+      removed += found.length;
+      return found;
+    },
+  });
   return removed;
 }
+const indexOf = (hay, needle, from) => {
+  outer: for (let k = from; k <= hay.length - needle.length; k++) {
+    for (let m = 0; m < needle.length; m++) if (hay[k + m] !== needle[m]) continue outer;
+    return k;
+  }
+  return -1;
+};
 
 // Every drawing of picture `xo`, or of a copy with the same pixels, cut from
 // every page and form. Returns how many went.
 function removeImage(doc, xo, fontCache) {
-  const ctx = doc.context;
   const same = (o) => o === xo || (o.contents.length === xo.contents.length && o.contents.every((b, i) => b === xo.contents[i]));
   let removed = 0;
-  const dropImage = (o) => same(o) && ++removed > 0;
-  for (const p of doc.getPages())
-    for (const r of eachStream(p, fontCache, { drop: () => false, dropImage })) {
-      if (!r.bytes) continue;
-      if (r.page) r.page.node.set(PDFName.of("Contents"), ctx.register(ctx.flateStream(r.bytes)));
-      else rewriteForm(ctx, r.form.ref, r.form.xo, r.bytes);
-    }
+  rewriteAll(doc, fontCache, { dropImage: (o) => same(o) && ++removed > 0 });
   return removed;
 }
 
