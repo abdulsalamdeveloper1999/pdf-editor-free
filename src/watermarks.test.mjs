@@ -5,6 +5,7 @@ import { createCanvas } from '@napi-rs/canvas';
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFString, StandardFonts, decodePDFRawStream } from 'pdf-lib';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { analyseWatermarks, removeDetection } from './watermarks.js';
+import { removeWatermark } from './redact.js';
 import { savePdf } from './pdf.js';
 
 const dist = new URL('../node_modules/pdfjs-dist/', import.meta.url).pathname;
@@ -171,6 +172,32 @@ test('repeated see-through logos are one image watermark; the small letterhead l
   assert.deepEqual(kinds(await analyseWatermarks(await reload(saved), { getDocument })), []);
 });
 
+test('a logo drawn faint as the background and solid as the letterhead: only the faint copies go, by list or by tap', async () => {
+  const make = async () => {
+    const doc = await PDFDocument.create();
+    const logo = await doc.embedPng(png(60, 60, (x, y) => (Math.hypot(x - 30, y - 30) < 25 ? [20, 160, 90, 255] : [0, 0, 0, 0])));
+    for (let i = 0; i < 2; i++) {
+      const p = await rawPage(doc, body, {}, [400, 500]);
+      p.drawImage(logo, { x: 20, y: 440, width: 40, height: 40 });
+      for (let r = 0; r < 4; r++) for (let c = 0; c < 3; c++) p.drawImage(logo, { x: 30 + c * 120, y: 20 + r * 100, width: 70, height: 70, opacity: 0.08 });
+    }
+    return reload(doc);
+  };
+  const pictures = async (doc) => {
+    const pdf = await getDocument({ data: await doc.save() }).promise;
+    return (await (await pdf.getPage(1)).getOperatorList()).fnArray.filter((f) => f === pdfjs.OPS.paintImageXObject).length;
+  };
+  const saved = await make();
+  const r = await analyseWatermarks(saved, { getDocument });
+  assert.deepEqual(kinds(r), ['image']);
+  assert.equal(r.items[0].regions[0].length, 12, 'the letterhead is not outlined');
+  assert.equal(await removeDetection(saved, r.items[0].spec), 24);
+  assert.equal(await pictures(saved), 1, 'the letterhead stays');
+  const tapped = await make();
+  assert.equal(removeWatermark(tapped, 0, 65, 55), 24);
+  assert.equal(await pictures(tapped), 1);
+});
+
 test('a faint vector watermark on every page is found and removed; table shading and dark artwork are not listed', async () => {
   const doc = await PDFDocument.create();
   const ring = '0.85 g 200 260 m 255 260 300 215 300 160 c 300 105 255 60 200 60 c f\n200 60 m 145 60 100 105 100 160 c 100 215 145 260 200 260 c f\n';
@@ -272,4 +299,48 @@ test('a 60-page file with a watermark on every page is analysed quickly', async 
   assert.equal(r.items.length, 1);
   assert.equal(r.items[0].pages.length, 60);
   assert.ok(ms < 5000, `took ${Math.round(ms)} ms`);
+});
+
+test('a black logo tiled across the page under a soft mask reads as faint: every copy is found and removed', async () => {
+  const doc = await PDFDocument.create();
+  const ctx = doc.context;
+  const mask = ctx.obj({ Type: 'Mask', S: 'Luminosity', G: ctx.register(ctx.stream('0.9 g 0 0 400 400 re f', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 400, 400] })) });
+  const gs = ctx.obj({ Type: 'ExtGState', SMask: mask });
+  // one logo (a ring), at four places: each copy has its own coordinates
+  const ring = (x, y) => `0 g ${x + 50} ${y + 30} m ${x + 5} ${y + 30} ${x} ${y + 5} ${x} ${y + 30} c ${x} ${y + 55} ${x + 5} ${y + 80} ${x + 50} ${y + 80} c f\n`;
+  // a dark rule between copies, so each is its own run of shapes, as in a real file
+  const tiles = [[40, 40], [200, 40], [40, 200], [200, 200]].map(([x, y]) => ring(x, y) + '0 g 390 390 1 1 re f\n').join('');
+  const src = body + 'q /GS1 gs ' + tiles + 'Q\n';
+  await rawPage(doc, src, { ExtGState: ctx.obj({ GS1: gs }) });
+  const saved = await reload(doc);
+  const r = await analyseWatermarks(saved);
+  assert.deepEqual(kinds(r), ['vector']);
+  assert.equal(await removeDetection(saved, r.items[0].spec), 4);
+  assert.deepEqual(kinds(await analyseWatermarks(await reload(saved))), []);
+  assert.deepEqual(await words(await savePdf(saved), 1), ['Keep this line of the letter']);
+});
+
+test('a very faint tiled mark in a page scan is found and cleaned; a see-through seal is left alone', async () => {
+  const doc = await PDFDocument.create();
+  const ctx = doc.context;
+  const [W, H] = [600, 800];
+  // paper, a tinted band and text bars, with short strokes only 3.5% darker, tiled over the whole page
+  const px = scan(W, H, false);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const u = (x + 2 * y) % 90, v = (2 * x - y + 2000) % 60;
+      const i = (y * W + x) * 4;
+      if (u < 8 && v < 40 && px[i] === 255 && px[i + 1] === 255) for (let k = 0; k < 3; k++) px[i + k] = 246;
+    }
+  const rgb = new Uint8Array(W * H * 3);
+  for (let i = 0; i < W * H; i++) [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]] = [px[i * 4], px[i * 4 + 1], px[i * 4 + 2]];
+  const page = ctx.register(ctx.flateStream(rgb, { Type: 'XObject', Subtype: 'Image', Width: W, Height: H, ColorSpace: 'DeviceRGB', BitsPerComponent: 8 }));
+  // a 600x600 seal with its own alpha: not a scan
+  const seal = ctx.register(ctx.flateStream(new Uint8Array(600 * 600 * 3).fill(10), { Type: 'XObject', Subtype: 'Image', Width: 600, Height: 600, ColorSpace: 'DeviceRGB', BitsPerComponent: 8, SMask: ctx.register(ctx.flateStream(new Uint8Array(600 * 600).fill(40), { Type: 'XObject', Subtype: 'Image', Width: 600, Height: 600, ColorSpace: 'DeviceGray', BitsPerComponent: 8 })) }));
+  await rawPage(doc, `q ${W} 0 0 ${H} 0 0 cm /A Do Q q 100 0 0 100 100 100 cm /S Do Q`, { XObject: ctx.obj({ A: page, S: seal }) }, [W, H]);
+  const saved = await reload(doc);
+  const r = await analyseWatermarks(saved, { getDocument });
+  assert.deepEqual(kinds(r), ['flattened']);
+  assert.equal(await removeDetection(saved, r.items[0].spec, { getDocument }), 1);
+  assert.deepEqual(kinds(await analyseWatermarks(await reload(saved), { getDocument })), []);
 });

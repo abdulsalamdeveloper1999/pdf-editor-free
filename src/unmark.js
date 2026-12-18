@@ -35,12 +35,21 @@ export function measure(rgba, W, H) {
 
 // The mark's darkening, or 0 if the page has none: a clear peak in the light
 // band that covers a real share of the page. Text edges spread evenly instead.
-function peak(f) {
+// Is the darkening band lo..hi present in most of a page's 8x8 cells? A tiled
+// mark is; a tinted band or cell sits in a few rows.
+function everywhere(f, W, H, lo, hi) {
+  const hits = new Uint32Array(64);
+  for (let i = 0; i < f.length; i++) if (f[i] >= lo && f[i] < hi) hits[(((i / W) | 0) * 8 / H | 0) * 8 + ((i % W) * 8 / W | 0)]++;
+  const need = 0.001 * (f.length / 64);
+  return hits.filter((n) => n > need).length >= 40;
+}
+
+function peak(f, W, H) {
   const h = new Uint32Array(BINS);
-  for (const v of f) if (v > 0.04 && v < 0.6) h[Math.floor(v * BINS)]++;
+  for (const v of f) if (v > 0.02 && v < 0.6) h[Math.floor(v * BINS)]++;
   // the tallest local maximum: tints and text edges only fall away from 0
   let best = 0;
-  for (let b = 4; b < 0.5 * BINS; b++)
+  for (let b = 2; b < 0.5 * BINS; b++)
     if (h[b] >= h[b - 1] && h[b] >= h[b + 1] && h[b] > h[b - 2] && h[b] > h[b + 2] && h[b] > h[best]) best = b;
   if (!best) return 0;
   const around = (h[best - 1] + h[best] + h[best + 1]) || 0;
@@ -49,19 +58,22 @@ function peak(f) {
   const side = (a, b) => Math.max(h[a] ?? 0, h[b] ?? 0);
   const floor = Math.max(1, Math.min(side(best - 4, best - 5), side(best + 4, best + 5)));
   // ponytail: thresholds tuned on generated samples; loosen if real marks are missed
-  return around > 0.004 * f.length && around > 6 * floor ? (best + 0.5) / BINS : 0;
+  if (!(around > 0.004 * f.length && around > 6 * floor)) return 0;
+  // a very faint mark (under 6% darkening) is told from a tint by where it is
+  if (best < 4 && !everywhere(f, W, H, (best - 1) / BINS, (best + 2) / BINS)) return 0;
+  return (best + 0.5) / BINS;
 }
 
 // Does this page picture carry a baked-in watermark?
 export function hasImageMark(rgba, W, H) {
-  return peak(measure(rgba, W, H)) > 0;
+  return peak(measure(rgba, W, H), W, H) > 0;
 }
 
 // Paints the watermark out of `rgba` in place. Returns the pixels changed (0 if
 // no mark was found).
 export function cleanImageMark(rgba, W, H) {
   const f = measure(rgba, W, H);
-  const f0 = peak(f);
+  const f0 = peak(f, W, H);
   if (!f0) return 0;
   const lo = f0 * 0.35;
   const hi = f0 + 0.12;
