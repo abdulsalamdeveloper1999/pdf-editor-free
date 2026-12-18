@@ -196,3 +196,75 @@ test('a see-through picture over the whole page is a watermark too; a scan filli
   assert.deepEqual(await words(out, 1), ['Kept']);
   assert.equal(await images(out, 2), 1);
 });
+
+// a page whose content is `src`, with Helvetica as /F1 and extra resources
+import { PDFName, PDFDict, PDFArray, PDFString, decodePDFRawStream } from 'pdf-lib';
+const rawPage = async (doc, src, res = {}) => {
+  const p = doc.addPage([400, 400]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  p.node.setFontDictionary(PDFName.of('F1'), font.ref);
+  for (const [k, v] of Object.entries(res)) p.node.Resources().set(PDFName.of(k), v);
+  p.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream(src)));
+  return p;
+};
+const content = (doc, i) => {
+  const c = doc.getPages()[i].node.Contents();
+  const list = c instanceof PDFArray ? c.asArray().map((r) => doc.context.lookup(r)) : [c];
+  return list.map((s) => Buffer.from(decodePDFRawStream(s).decode()).toString('latin1')).join('\n');
+};
+const body = 'BT /F1 12 Tf 40 360 Td (Keep me) Tj ET\n';
+
+test('watermarks a PDF tool tagged as such go wherever the click was: artifact, layer, Acrobat form, annotation', async () => {
+  const doc = await PDFDocument.create();
+  const ctx = doc.context;
+  // 1. Acrobat-style artifact, level text that a click could never take
+  await rawPage(doc, body + '/Artifact <</Subtype /Watermark /Type /Pagination>> BDC q 0.8 g BT /F1 48 Tf 1 0 0 1 60 200 Tm (SAMPLE) Tj ET Q EMC\n');
+  // 2. a layer named Watermark
+  const ocg = ctx.register(ctx.obj({ Type: 'OCG', Name: PDFString.of('Watermark') }));
+  await rawPage(doc, body + '/OC /MC0 BDC BT /F1 48 Tf 60 200 Td (DRAFT) Tj ET EMC\n', { Properties: ctx.obj({ MC0: ocg }) });
+  // 3. Acrobat's Add Watermark form, drawn with Do
+  const form = ctx.register(ctx.stream('BT /F1 40 Tf 10 10 Td (COPY) Tj ET', {
+    Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 300, 80],
+    PieceInfo: ctx.obj({ ADBE_CompoundType: ctx.obj({ Private: 'Watermark' }) }),
+    Resources: doc.getPages()[0].node.Resources(),
+  }));
+  await rawPage(doc, body + 'q 1 0 0 1 50 150 cm /Fm0 Do Q\n', { XObject: ctx.obj({ Fm0: form }) });
+  // 4. a watermark annotation
+  const p4 = await rawPage(doc, body);
+  p4.node.set(PDFName.of('Annots'), ctx.obj([ctx.register(ctx.obj({ Type: 'Annot', Subtype: 'Watermark', Rect: [0, 0, 400, 400] }))]));
+  const saved = await PDFDocument.load(await doc.save());
+  const before = await saved.save();
+  assert.deepEqual(await words(before, 1), ['Keep me', 'SAMPLE']);
+  const cut = [];
+  assert.equal(removeWatermark(saved, 0, 5, 5, cut), 4); // a click on nothing in particular
+  // their letters leave the editor's text layer, on every page
+  const src = await pdfjs.getDocument({ data: new Uint8Array(before) }).promise;
+  for (const page of [1, 2, 3]) {
+    const items = (await (await src.getPage(page)).getTextContent()).items.filter((i) => i.str.trim()).map((i) => ({ ...i, page }));
+    assert.deepEqual(items.filter((i) => !wipedBy(i, cut)).map((i) => i.str), ['Keep me'], `text layer ${page}`);
+  }
+  const out = await savePdf(saved);
+  for (const n of [1, 2, 3, 4]) assert.deepEqual(await words(out, n), ['Keep me'], `page ${n}`);
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(out) }).promise;
+  assert.equal((await (await pdf.getPage(4)).getAnnotations()).length, 0);
+  assert.equal(removeWatermark(await PDFDocument.load(out), 0, 5, 5), 0); // nothing left
+});
+
+test('a watermark drawn as faint shapes goes from every page; table shading in the same grey, and dark shapes, stay', async () => {
+  const doc = await PDFDocument.create();
+  // a ring of two curves, light grey, then a dark logo curve and a light table cell
+  const ring = '0.85 g 200 260 m 255 260 300 215 300 160 c 300 105 255 60 200 60 c f\n200 60 m 145 60 100 105 100 160 c 100 215 145 260 200 260 c f\n';
+  const page = body + 'q 0.85 g 40 300 150 20 re f Q\n' + 'q ' + ring + 'Q\n' + 'q 0 g 20 20 m 40 40 60 20 80 20 c f Q\n';
+  await rawPage(doc, page);
+  await rawPage(doc, page);
+  const saved = await PDFDocument.load(await doc.save());
+  assert.equal(removeWatermark(saved, 0, 50, 310), 0); // the table cell: straight lines only
+  assert.equal(removeWatermark(saved, 0, 50, 25), 0); // the dark logo
+  assert.equal(removeWatermark(saved, 0, 200, 250), 2); // the ring, on both pages
+  for (const i of [0, 1]) {
+    const c = content(saved, i);
+    assert.ok(!c.includes('255 260 300 215'), `ring gone from page ${i + 1}`);
+    assert.ok(c.includes('40 300 150 20 re f') && c.includes('20 20 m 40 40'), 'cell and dark logo stay');
+  }
+  assert.deepEqual(await words(await savePdf(saved), 1), ['Keep me']);
+});
