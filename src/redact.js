@@ -154,7 +154,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
   const failed = new Set();
   const fail = (hits) => hits.forEach((b) => failed.add(b.id));
 
-  let gs = { ctm: ctm0, font: null, size: 0, tc: 0, tw: 0, th: 1, tl: 0, rise: 0, fill: "0 g", lum: 0, ca: 1 };
+  let gs = { ctm: ctm0, font: null, size: 0, tc: 0, tw: 0, th: 1, tl: 0, rise: 0, fill: "0 g", lum: 0, ca: 1, lw: 1 };
   const stack = [];
   let tm = ID;
   let tlm = ID;
@@ -278,6 +278,9 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
         gs.lum = v.length === 1 ? v[0] : v.length === 3 ? 0.3 * v[0] + 0.59 * v[1] + 0.11 * v[2] : v.length === 4 ? (1 - v[3]) * (1 - (0.3 * v[0] + 0.59 * v[1] + 0.11 * v[2])) : 0;
         break;
       }
+      case "w":
+        gs.lw = n(1);
+        break;
       case "cs":
         [gs.fill, gs.lum, gs.pattern] = [`${operands[0]?.v} cs`, 0, false];
         break;
@@ -321,7 +324,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
           const xs = path.pts.map((q) => q[0]);
           const ys = path.pts.map((q) => q[1]);
           const box = { left: Math.min(...xs), right: Math.max(...xs), bottom: Math.min(...ys), top: Math.max(...ys) };
-          onPath?.({ start: path.start, end: tk.e, box, curvy: path.curvy, rect: path.rect, key: `${gs.fill}|${gs.ca}`, lum: gs.lum, ca: gs.ca, pattern: !!gs.pattern, seq }, bytes);
+          onPath?.({ start: path.start, end: tk.e, box, curvy: path.curvy, rect: path.rect, key: `${gs.fill}|${gs.ca}`, lum: gs.lum, ca: gs.ca, pattern: !!gs.pattern, seq, stroke: "SsBb".includes(tk.v[0]), lw: Math.abs(gs.lw * Math.hypot(gs.ctm[0], gs.ctm[1])), wm: inWm || marks.some((o) => o.wm) }, bytes);
         }
         path = null;
         break;
@@ -427,7 +430,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
           area = mapRect(ctm, x0, y0, x1, y1);
         } else if (sub !== "/Image") break;
         else {
-          onImage?.(xo, area, gs.ca);
+          onImage?.(xo, area, gs.ca, inWm || marks.some((o) => o.wm));
           if (dropImage?.(xo)) {
             cuts.push({ start: operands[operands.length - 1].s, end: tk.e, src: "" });
             break;
@@ -446,7 +449,7 @@ function walk(bytes, resources, boxes, todo, fontCache, opts = {}) {
         break;
       case "ID": {
         const end = skipInlineImage(bytes, tk.e);
-        if (inlineStart >= 0) onInline?.({ start: inlineStart, end }, mapRect(gs.ctm, 0, 0, 1, 1), bytes);
+        if (inlineStart >= 0) onInline?.({ start: inlineStart, end }, mapRect(gs.ctm, 0, 0, 1, 1), bytes, inWm || marks.some((o) => o.wm));
         if (inlineStart >= 0 && hitsOf(mapRect(gs.ctm, 0, 0, 1, 1)).length)
           cuts.push({ start: inlineStart, end, src: "" }); // the whole image goes
         inlineStart = -1;
@@ -486,11 +489,11 @@ function styleOf(dict, size, m) {
   };
 }
 // neither level nor upright: how watermarks are drawn, and body text isn't
-const slanted = (angle) => {
+export const slanted = (angle) => {
   const off = ((angle % 90) + 90) % 90;
   return off >= 1 && off <= 89;
 };
-const sameStyle = (a, b) =>
+export const sameStyle = (a, b) =>
   a.font === b.font &&
   Math.abs(a.size - b.size) <= Math.max(a.size, b.size) * 0.03 &&
   Math.abs(((a.angle - b.angle + 540) % 360) - 180) < 1;
@@ -639,7 +642,7 @@ const rgbOf = (rgba) => {
 
 // An image XObject alone, one pixel per sample, as RGBA on white (its SMask
 // and stencil Mask left out).
-async function renderImage(ctx, xo, W, H, getDocument) {
+export async function renderImage(ctx, xo, W, H, getDocument, scale = 1) {
   const mini = await PDFDocument.create();
   const copy = PDFObjectCopier.for(ctx, mini.context).copy(xo);
   copy.dict.delete(PDFName.of("SMask"));
@@ -653,25 +656,21 @@ async function renderImage(ctx, xo, W, H, getDocument) {
   try {
     const pdf = await task.promise;
     const pg = await pdf.getPage(1);
-    const { canvas, context } = pdf.canvasFactory.create(W, H);
-    await pg.render({ canvasContext: context, canvas, viewport: pg.getViewport({ scale: 1 }), background: "white" }).promise;
-    return context.getImageData(0, 0, W, H).data;
+    const [w, h] = [Math.max(1, Math.round(W * scale)), Math.max(1, Math.round(H * scale))];
+    const { canvas, context } = pdf.canvasFactory.create(w, h);
+    await pg.render({ canvasContext: context, canvas, viewport: pg.getViewport({ scale: w / W }), background: "white" }).promise;
+    return context.getImageData(0, 0, w, h).data;
   } finally {
     await task.destroy();
   }
 }
 
-/**
- * Paints a watermark baked into page `pageIndex`'s images out of their pixels
- * (see unmark.js): a scan, or a page exported as one picture. Images too small
- * to be a page (logos, stamps) are left alone. Changes `doc` in place; returns
- * how many images were cleaned. jpeg(rgba, w, h) -> JPEG bytes stores the
- * result compactly; without it the pixels are stored losslessly.
- */
-export async function cleanImageMarks(doc, pageIndex, { getDocument, jpeg }) {
+// The page-sized pictures drawn on page `pageIndex` (scans, full-page
+// backgrounds), with their refs: [ref, xo, W, H]. Stencil masks and pictures
+// under 500x500 px (logos, stamps) are left out.
+export function pagePictures(doc, pageIndex) {
   const ctx = doc.context;
   const page = doc.getPages()[pageIndex];
-  if (!page) return 0;
   const images = new Map();
   const seen = new Set();
   const visit = (res) => {
@@ -683,29 +682,114 @@ export async function cleanImageMarks(doc, pageIndex, { getDocument, jpeg }) {
       if (!(xo instanceof PDFRawStream)) continue;
       const sub = xo.dict.get(PDFName.of("Subtype"))?.toString();
       if (sub === "/Image") images.set(ref.toString(), [ref, xo]);
-      else if (sub === "/Form") visit(xo.dict.lookupMaybe(PDFName.of("Resources"), PDFDict));
+      // a picture already cleaned (see patchedPicture) isn't a page picture any more
+      else if (sub === "/Form" && !xo.dict.has(CLEANED)) visit(xo.dict.lookupMaybe(PDFName.of("Resources"), PDFDict));
     }
   };
-  visit(page.node.Resources());
-  let cleaned = 0;
+  if (page) visit(page.node.Resources());
+  const out = [];
   for (const [ref, xo] of images.values()) {
     const d = xo.dict;
     const W = d.lookupMaybe(PDFName.of("Width"), PDFNumber)?.asNumber();
     const H = d.lookupMaybe(PDFName.of("Height"), PDFNumber)?.asNumber();
     // ponytail: 500x500 px is "page sized"; lower it if small scans get missed
     if (!W || !H || W * H < 250000 || d.get(PDFName.of("ImageMask"))?.toString() === "true") continue;
-    const rgba = await renderImage(ctx, xo, W, H, getDocument);
+    out.push([ref, xo, W, H]);
+  }
+  return out;
+}
+
+// Filters whose pixels are already approximate: re-encoding them would add a
+// second round of artefacts, so cleaned areas are laid over them instead.
+const LOSSY = ["/DCTDecode", "/JPXDecode"];
+const filtersOf = (d) => {
+  const f = d.lookup(PDFName.of("Filter"));
+  return f instanceof PDFArray ? f.asArray().map(String) : f ? [String(f)] : [];
+};
+
+/**
+ * Paints a watermark baked into page `pageIndex`'s page-sized pictures out of
+ * their pixels (see unmark.js): a scan, or a full-page background. Same pixel
+ * size always. A losslessly stored picture is stored losslessly again (grey
+ * stays grey); a JPEG one is kept byte for byte, and lossless patches of the
+ * cleaned areas are drawn over it, so nothing is compressed twice. `only`
+ * (image keys, see imageKey) limits it to those pictures. Changes `doc` in
+ * place; returns how many pictures were cleaned.
+ */
+export async function cleanImageMarks(doc, pageIndex, { getDocument, only = null }) {
+  const ctx = doc.context;
+  let cleaned = 0;
+  for (const [ref, xo, W, H] of pagePictures(doc, pageIndex)) {
+    if (only && !only.has(imageKey(xo))) continue;
+    const before = await renderImage(ctx, xo, W, H, getDocument);
+    const rgba = before.slice();
     if (!cleanImageMark(rgba, W, H)) continue;
-    const keep = {};
-    for (const [k, v] of d.entries()) {
-      const key = k.toString().slice(1);
-      if (!["Length", "Filter", "DecodeParms", "Decode", "ColorSpace", "BitsPerComponent", "Alternates"].includes(key)) keep[key] = v;
+    const d = xo.dict;
+    if (filtersOf(d).some((f) => LOSSY.includes(f)) && !d.has(PDFName.of("SMask"))) {
+      ctx.assign(ref, patchedPicture(ctx, ctx.register(xo), before, rgba, W, H));
+    } else {
+      const keep = {};
+      for (const [k, v] of d.entries()) {
+        const key = k.toString().slice(1);
+        if (!["Length", "Filter", "DecodeParms", "Decode", "ColorSpace", "BitsPerComponent", "Alternates"].includes(key)) keep[key] = v;
+      }
+      const grey = isGrey(rgba);
+      const info = { ...keep, ColorSpace: grey ? "DeviceGray" : "DeviceRGB", BitsPerComponent: 8 };
+      ctx.assign(ref, ctx.flateStream(grey ? greyOf(rgba) : rgbOf(rgba), info));
     }
-    const info = { ...keep, ColorSpace: "DeviceRGB", BitsPerComponent: 8 };
-    ctx.assign(ref, jpeg ? ctx.stream(await jpeg(rgba, W, H), { ...info, Filter: "DCTDecode" }) : ctx.flateStream(rgbOf(rgba), info));
     cleaned++;
   }
   return cleaned;
+}
+
+const isGrey = (rgba) => {
+  for (let i = 0; i < rgba.length; i += 4) if (rgba[i] !== rgba[i + 1] || rgba[i] !== rgba[i + 2]) return false;
+  return true;
+};
+const greyOf = (rgba) => {
+  const g = new Uint8Array(rgba.length / 4);
+  for (let i = 0; i < g.length; i++) g[i] = rgba[i * 4];
+  return g;
+};
+
+// A form standing in for picture `orig` (drawn in the same unit square): the
+// untouched picture, then a lossless patch over each run of changed 32x32 px
+// tiles.
+const TILE = 32;
+const CLEANED = PDFName.of("PDFOwnerCleaned"); // a private key on the stand-in form
+function patchedPicture(ctx, orig, before, after, W, H) {
+  const changed = (tx, ty) => {
+    for (let y = ty * TILE; y < Math.min(H, (ty + 1) * TILE); y++)
+      for (let x = tx * TILE, i = (y * W + x) * 4; x < Math.min(W, (tx + 1) * TILE); x++, i += 4)
+        if (before[i] !== after[i] || before[i + 1] !== after[i + 1] || before[i + 2] !== after[i + 2]) return true;
+    return false;
+  };
+  const xobjs = { O: orig };
+  let src = "q /O Do Q\n";
+  let n = 0;
+  for (let ty = 0; ty * TILE < H; ty++) {
+    for (let tx = 0; tx * TILE < W; ) {
+      if (!changed(tx, ty)) {
+        tx++;
+        continue;
+      }
+      const t0 = tx;
+      while (tx * TILE < W && changed(tx, ty)) tx++;
+      const [px, py] = [t0 * TILE, ty * TILE];
+      const [pw, ph] = [Math.min(W, tx * TILE) - px, Math.min(H, (ty + 1) * TILE) - py];
+      const rgb = new Uint8Array(pw * ph * 3);
+      for (let y = 0; y < ph; y++)
+        for (let x = 0; x < pw; x++) {
+          const [i, j] = [((py + y) * W + px + x) * 4, (y * pw + x) * 3];
+          [rgb[j], rgb[j + 1], rgb[j + 2]] = [after[i], after[i + 1], after[i + 2]];
+        }
+      const name = `P${n++}`;
+      xobjs[name] = ctx.register(ctx.flateStream(rgb, { Type: "XObject", Subtype: "Image", Width: pw, Height: ph, ColorSpace: "DeviceRGB", BitsPerComponent: 8 }));
+      const f = (v) => +v.toFixed(6);
+      src += `q ${f(pw / W)} 0 0 ${f(ph / H)} ${f(px / W)} ${f(1 - (py + ph) / H)} cm /${name} Do Q\n`;
+    }
+  }
+  return ctx.flateStream(new TextEncoder().encode(src), { Type: "XObject", Subtype: "Form", BBox: [0, 0, 1, 1], Resources: ctx.obj({ XObject: ctx.obj(xobjs) }), PDFOwnerCleaned: true });
 }
 
 // A form XObject with new content, its other entries kept.
@@ -880,7 +964,7 @@ function join(streams) {
   return out;
 }
 
-function eachStream(page, fontCache, opts, boxes = []) {
+export function eachStream(page, fontCache, opts, boxes = []) {
   const ctx = page.node.context;
   const forms = [];
   let up = null; // the form being walked: the parent of forms it draws
@@ -971,8 +1055,16 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
     if (inline) return cutEverywhere(doc, fontCache, inline);
   }
   if (!pick) return 0;
-  // faint level text goes with its look-alikes, never with dark text of that font and size
-  const match = (s) => sameStyle(s, pick) && (!level || s.faint);
+  return removeTextStyle(doc, pick, !!level, cut, fontCache);
+}
+
+/**
+ * Every text run drawn in `style`'s font, size and angle, on every page; with
+ * `level`, only the faint ones (light or see-through), so dark text in that
+ * font and size stays. `cut` as for removeWatermark. Returns the runs removed.
+ */
+export function removeTextStyle(doc, style, level, cut = null, fontCache = new Map()) {
+  const match = (s) => sameStyle(s, style) && (!level || s.faint);
   // before any stream changes: a form drawn on several pages is cut only once
   if (cut)
     doc.getPages().forEach((p, i) =>
@@ -988,7 +1080,7 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
 }
 
 // Walks every page and form with `opts` and stores the streams that changed.
-function rewriteAll(doc, fontCache, opts) {
+export function rewriteAll(doc, fontCache, opts) {
   const ctx = doc.context;
   for (const p of doc.getPages())
     for (const r of eachStream(p, fontCache, { drop: () => false, ...opts })) {
@@ -1044,7 +1136,7 @@ function removeShapes(doc, { p, bytes }, list, fontCache) {
 }
 
 // Cuts every copy of the content bytes `needle` from every page and form.
-function cutEverywhere(doc, fontCache, needle) {
+export function cutEverywhere(doc, fontCache, needle) {
   let removed = 0;
   rewriteAll(doc, fontCache, {
     extraCuts(b) {
@@ -1060,67 +1152,39 @@ function cutEverywhere(doc, fontCache, needle) {
 // A stamp or text-box annotation under the point, and every one like it (same
 // kind, place and text) on every page.
 const NOTE_KINDS = ["/Stamp", "/FreeText"];
-function removeAnnots(doc, pageIndex, x, y) {
+const annotKind = (a) => (a instanceof PDFDict ? a.get(PDFName.of("Subtype"))?.toString() : null);
+export const annotRect = (a) => (a.lookup(PDFName.of("Rect"))?.asArray?.() ?? []).map((v) => v.asNumber?.() ?? 0);
+// what makes two stamps the same one: kind, place and text
+export const annotSig = (a) => {
+  const t = a.lookup(PDFName.of("Contents"));
+  return `${annotKind(a)}|${annotRect(a).map(Math.round).join()}|${t?.decodeText?.() ?? ""}`;
+};
+export const isNote = (a) => NOTE_KINDS.includes(annotKind(a));
+// Every stamp or text box with signature `want`, from every page.
+export function removeAnnotsLike(doc, want) {
   const look = (r) => doc.context.lookup(r);
-  const kind = (a) => (a instanceof PDFDict ? a.get(PDFName.of("Subtype"))?.toString() : null);
-  const rect = (a) => (a.lookup(PDFName.of("Rect"))?.asArray?.() ?? []).map((v) => v.asNumber?.() ?? 0);
-  const sig = (a) => {
-    const t = a.lookup(PDFName.of("Contents"));
-    return `${kind(a)}|${rect(a).map(Math.round).join()}|${t?.decodeText?.() ?? ""}`;
-  };
-  const annots = doc.getPages()[pageIndex]?.node.lookup(PDFName.of("Annots"));
-  if (!(annots instanceof PDFArray)) return 0;
-  const hit = annots.asArray().map(look).findLast((a) => {
-    if (!NOTE_KINDS.includes(kind(a))) return false;
-    const [x0, y0, x1, y1] = rect(a);
-    return Math.min(x0, x1) <= x && x <= Math.max(x0, x1) && Math.min(y0, y1) <= y && y <= Math.max(y0, y1);
-  });
-  if (!hit) return 0;
-  const want = sig(hit);
   let n = 0;
   for (const p of doc.getPages()) {
     const list = p.node.lookup(PDFName.of("Annots"));
     if (!(list instanceof PDFArray)) continue;
-    const keep = list.asArray().filter((r) => !(NOTE_KINDS.includes(kind(look(r))) && sig(look(r)) === want));
+    const keep = list.asArray().filter((r) => !(isNote(look(r)) && annotSig(look(r)) === want));
     n += list.size() - keep.length;
     if (keep.length < list.size()) p.node.set(PDFName.of("Annots"), doc.context.obj(keep));
   }
   return n;
 }
-
-/**
- * A picture that looks laid over the pages as a watermark, for the banner:
- * drawn see-through (or a see-through picture covering over 15% of the page),
- * on at least two pages, or on the only page. Returns { pages, pageIndex, x,
- * y } (a point on it, for removeWatermark) or null. Small see-through logos in
- * a letterhead don't count.
- */
-export function findPictureMark(doc) {
-  const fontCache = new Map();
-  const found = new Map(); // picture -> { pages, pageIndex, x, y }
-  const keyOf = (xo) => {
-    let h = 2166136261;
-    for (let k = 0; k < xo.contents.length; k += 1 + (xo.contents.length >> 16)) h = Math.imul(h ^ xo.contents[k], 16777619);
-    return `${xo.contents.length}:${h}`;
-  };
-  doc.getPages().forEach((p, i) => {
-    const { width: pw, height: ph } = p.getMediaBox();
-    eachStream(p, fontCache, {
-      drop: () => false,
-      onImage(xo, a, ca) {
-        const share = ((a.right - a.left) * (a.top - a.bottom)) / (pw * ph);
-        const clear = xo.dict.has(PDFName.of("SMask"));
-        if (!(ca < 1 || (clear && share > 0.15)) || (share > 0.8 && !clear && ca >= 1)) return;
-        const key = keyOf(xo);
-        if (!found.has(key)) found.set(key, { pages: new Set(), pageIndex: i, x: (a.left + a.right) / 2, y: (a.bottom + a.top) / 2 });
-        found.get(key).pages.add(i);
-      },
-    });
+function removeAnnots(doc, pageIndex, x, y) {
+  const look = (r) => doc.context.lookup(r);
+  const annots = doc.getPages()[pageIndex]?.node.lookup(PDFName.of("Annots"));
+  if (!(annots instanceof PDFArray)) return 0;
+  const hit = annots.asArray().map(look).findLast((a) => {
+    if (!isNote(a)) return false;
+    const [x0, y0, x1, y1] = annotRect(a);
+    return Math.min(x0, x1) <= x && x <= Math.max(x0, x1) && Math.min(y0, y1) <= y && y <= Math.max(y0, y1);
   });
-  const best = [...found.values()].sort((a, b) => b.pages.size - a.pages.size)[0];
-  if (!best || (best.pages.size < 2 && doc.getPageCount() > 1)) return null;
-  return { pages: best.pages.size, pageIndex: best.pageIndex, x: best.x, y: best.y };
+  return hit ? removeAnnotsLike(doc, annotSig(hit)) : 0;
 }
+
 const indexOf = (hay, needle, from) => {
   outer: for (let k = from; k <= hay.length - needle.length; k++) {
     for (let m = 0; m < needle.length; m++) if (hay[k + m] !== needle[m]) continue outer;
@@ -1129,14 +1193,28 @@ const indexOf = (hay, needle, from) => {
   return -1;
 };
 
-// Every drawing of picture `xo`, or of a copy with the same pixels, cut from
-// every page and form. Returns how many went.
-function removeImage(doc, xo, fontCache) {
-  const same = (o) => o === xo || (o.contents.length === xo.contents.length && o.contents.every((b, i) => b === xo.contents[i]));
+// A picture's identity across copies of the file and repeated embeds: its
+// stored bytes, hashed.
+export function imageKey(xo) {
+  let h = 2166136261;
+  for (const b of xo.contents) h = Math.imul(h ^ b, 16777619);
+  return `${xo.contents.length}:${h >>> 0}`;
+}
+
+// Every drawing of a picture with key `key` (see imageKey) cut from every page
+// and form. Returns how many went.
+export function removePicture(doc, key, fontCache = new Map()) {
+  const keys = new Map(); // a picture's key, worked out once
   let removed = 0;
-  rewriteAll(doc, fontCache, { dropImage: (o) => same(o) && ++removed > 0 });
+  rewriteAll(doc, fontCache, {
+    dropImage(o) {
+      if (!keys.has(o)) keys.set(o, imageKey(o));
+      return keys.get(o) === key && ++removed > 0;
+    },
+  });
   return removed;
 }
+const removeImage = (doc, xo, fontCache) => removePicture(doc, imageKey(xo), fontCache);
 
 // A pdf.js text item's size, angle, and a point inside its first letter
 // (along the baseline, then up), all in page space.

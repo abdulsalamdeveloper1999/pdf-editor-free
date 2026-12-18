@@ -1,7 +1,6 @@
 import { createWorker } from "tesseract.js";
 import { linesToItems } from "./ocr";
 import { GOOD_MATCH, cssName, matchFonts } from "./font-match";
-import { hasImageMark } from "./unmark";
 
 // Everything tesseract needs is served from /tesseract/ (see vite.config.js),
 // so OCR works offline, in the browser and in the Electron build.
@@ -26,8 +25,7 @@ async function read(page, rotation) {
 }
 
 // Reads a pdf.js page with no text layer. Returns { items, styles } like the
-// pdf.js text content the rest of the app uses, and `marked`: whether the scan
-// carries a baked-in watermark.
+// pdf.js text content the rest of the app uses.
 export async function ocrPage(page, pageNum) {
   worker ??= createWorker("eng", 1, {
     workerPath: `${base}worker.min.js`,
@@ -46,10 +44,9 @@ export async function ocrPage(page, pageNum) {
   const { vp, canvas } = best;
   const lines = best.lines.filter((l) => l.confidence >= MIN_CONFIDENCE); // drop garbage
   // a watermark baked into the scan: offered for removal like a text one
-  const marked = hasImageMark(canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
   const matches = await matchFonts(canvas, lines);
   const styles = Object.fromEntries(
     matches.map(({ font }) => [font.file, { fontFamily: `"${cssName(font)}"` }]),
   );
-  return { items: linesToItems(lines, matches, vp, pageNum, GOOD_MATCH), styles, marked };
+  return { items: linesToItems(lines, matches, vp, pageNum, GOOD_MATCH), styles };
 }
