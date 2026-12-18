@@ -114,7 +114,7 @@ function metricsOf(dict) {
 // onGlyph(char, box, style), if given, sees every glyph it can place, in user
 // space of the stream (ctm0 maps that to the page). style describes the text
 // run it is in; drop(style) -> true cuts that whole run, and queues every form.
-function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, drop } = {}) {
+function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, drop, onImage, dropImage } = {}) {
   const toks = tokenize(bytes);
   const cuts = []; // { start, end, src }
   const failed = new Set();
@@ -314,6 +314,13 @@ function walk(bytes, resources, boxes, todo, fontCache, { ctm0 = ID, onGlyph, dr
           const [x0, y0, x1, y1] = bb ? bb.asArray().map((v) => v.asNumber?.() ?? 0) : [-1e5, -1e5, 1e5, 1e5];
           area = mapRect(ctm, x0, y0, x1, y1);
         } else if (sub !== "/Image") break;
+        else {
+          onImage?.(xo, area);
+          if (dropImage?.(xo)) {
+            cuts.push({ start: operands[operands.length - 1].s, end: tk.e, src: "" });
+            break;
+          }
+        }
         const hits = drop && sub === "/Form" ? [{ id: "drop", left: 0, bottom: 0, right: 0, top: 0 }] : hitsOf(area);
         const back = inv(ctm);
         if (!hits.length || !back) break;
@@ -784,15 +791,16 @@ function eachStream(page, fontCache, opts, boxes = []) {
 }
 
 /**
- * Removes a watermark: the text run under point {x, y} (PDF user space) on
- * page `pageIndex`, and every run drawn in the same font, size and angle on
- * every page. The glyphs are cut from the file, like a redaction.
- * Changes `doc` in place; returns the number of runs removed (0 if there is
- * no text at the point). If `cut` (an array) is given, cut[pageIndex] gets the
+ * Removes a watermark: the slanted text run under point {x, y} (PDF user
+ * space) on page `pageIndex`, and every run drawn in the same font, size and
+ * angle on every page; or, with no slanted text there, the picture under the
+ * point and every drawing of it. Level text is never taken. Cut from the
+ * file, like a redaction. Changes `doc` in place; returns the number of runs
+ * or pictures removed (0 if there is no watermark at the point). If `cut` (an array) is given, cut[pageIndex] gets the
  * glyph boxes of every removed run, { left, bottom, right, top, size, angle },
  * for wipedBy() to tell which extracted text items went with them.
- * ponytail: text-drawn watermarks only; one baked into an image or drawn as
- * vector outlines stays.
+ * ponytail: a mark drawn as vector outlines stays; one baked into a scan is
+ * cleanImageMarks' job.
  */
 export function removeWatermark(doc, pageIndex, x, y, cut) {
   const ctx = doc.context;
@@ -801,6 +809,8 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
   if (!page) return 0;
   let pick = null;
   let best = Infinity;
+  let logo = null; // the last picture drawn under the point, smaller than the page
+  const { width: pw, height: ph } = page.getMediaBox();
   eachStream(page, fontCache, {
     drop: () => false, // cuts nothing; makes the walk go into forms
     every: true, // a click on any copy of a tiled form
@@ -810,7 +820,16 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
       const d = (b.right - b.left) * (b.top - b.bottom) + (slanted(style.angle) ? 0 : 1e9);
       if (d < best) [best, pick] = [d, style];
     },
+    onImage(xo, a) {
+      // a scan fills the page: cleanImageMarks paints its mark out instead. A
+      // page-sized picture with see-through parts is an overlay, so it counts.
+      const scan = (a.right - a.left) * (a.top - a.bottom) > 0.8 * pw * ph && !xo.dict.has(PDFName.of("SMask"));
+      if (!scan && a.left <= x && x <= a.right && a.bottom <= y && y <= a.top) logo = xo;
+    },
   });
+  // slanted text beats a picture; level text is the letter itself, never a watermark
+  if (pick && !slanted(pick.angle)) pick = null;
+  if (logo && !pick) return removeImage(doc, logo, fontCache);
   if (!pick) return 0;
   // before any stream changes: a form drawn on several pages is cut only once
   if (cut)
@@ -825,6 +844,22 @@ export function removeWatermark(doc, pageIndex, x, y, cut) {
   const drop = (style) => sameStyle(style, pick) && ++removed > 0;
   for (const p of doc.getPages())
     for (const r of eachStream(p, fontCache, { drop })) {
+      if (!r.bytes) continue;
+      if (r.page) r.page.node.set(PDFName.of("Contents"), ctx.register(ctx.flateStream(r.bytes)));
+      else rewriteForm(ctx, r.form.ref, r.form.xo, r.bytes);
+    }
+  return removed;
+}
+
+// Every drawing of picture `xo`, or of a copy with the same pixels, cut from
+// every page and form. Returns how many went.
+function removeImage(doc, xo, fontCache) {
+  const ctx = doc.context;
+  const same = (o) => o === xo || (o.contents.length === xo.contents.length && o.contents.every((b, i) => b === xo.contents[i]));
+  let removed = 0;
+  const dropImage = (o) => same(o) && ++removed > 0;
+  for (const p of doc.getPages())
+    for (const r of eachStream(p, fontCache, { drop: () => false, dropImage })) {
       if (!r.bytes) continue;
       if (r.page) r.page.node.set(PDFName.of("Contents"), ctx.register(ctx.flateStream(r.bytes)));
       else rewriteForm(ctx, r.form.ref, r.form.xo, r.bytes);

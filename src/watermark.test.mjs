@@ -43,12 +43,17 @@ test('a tiled watermark goes from every page and form; body text with the same w
   assert.deepEqual(await words(out, 2), ['Second page', 'Report marked CONFIDENTIAL']);
 });
 
-test('a click with no text under it removes nothing', async () => {
+test('a click with no text under it, or on level body text, removes nothing', async () => {
   const doc = await PDFDocument.create();
-  doc.addPage([200, 200]).drawText('Hello', { x: 20, y: 150, size: 12, font: await doc.embedFont(StandardFonts.Helvetica) });
+  const p = doc.addPage([200, 200]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  p.drawText('Hello', { x: 20, y: 150, size: 12, font });
+  p.drawText('DRAFT', { x: 40, y: 60, size: 30, font, rotate: degrees(40) });
   const saved = await PDFDocument.load(await doc.save());
   assert.equal(removeWatermark(saved, 0, 100, 20), 0);
-  assert.ok(removeWatermark(saved, 0, 24, 153) > 0); // and the same click on the word does
+  assert.equal(removeWatermark(saved, 0, 24, 153), 0); // the letter's own text stays
+  assert.equal(await words(await savePdf(saved), 1).then((w) => w.join(' ')), 'Hello DRAFT');
+  assert.ok(removeWatermark(saved, 0, 44, 66) > 0); // a slanted word is a watermark
 });
 
 test('findWatermark spots slanted repeated text, not a level header on every page, and its point removes it', async () => {
@@ -124,4 +129,70 @@ test('removes a watermark from a page whose content stream is very large', async
   const a = Math.PI / 6;
   assert.equal(removeWatermark(saved, 0, 40 + 8 * Math.cos(a), 60 + 8 * Math.sin(a) + 4), 3);
   assert.deepEqual(await words(await savePdf(saved), 1), ['Body']);
+});
+
+// a w x h PNG of one colour, made with pdf-lib's own PNG reader in mind
+import { deflateSync } from 'node:zlib';
+const png = (w, h, px) => {
+  const n = px.length; // 3: RGB, 4: RGBA
+  const table = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc32 = (buf) => { let c = ~0; for (const x of buf) c = table[(c ^ x) & 0xff] ^ (c >>> 8); return ~c >>> 0; };
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, 'ascii');
+    data.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = n === 4 ? 6 : 2;
+  const raw = Buffer.alloc((w * n + 1) * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw.set(px, y * (w * n + 1) + 1 + x * n);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+};
+const images = async (bytes, n) => {
+  const page = await (await pdfjs.getDocument({ data: new Uint8Array(bytes) }).promise).getPage(n);
+  const ops = (await page.getOperatorList()).fnArray;
+  return ops.filter((f) => f === pdfjs.OPS.paintImageXObject).length;
+};
+
+test('a logo picture laid over the page as a watermark goes from every page; other pictures and the text stay', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const logo = png(60, 40, [200, 30, 30]);
+  const p1 = doc.addPage([400, 400]);
+  p1.drawImage(await doc.embedPng(png(30, 10, [0, 0, 200])), { x: 20, y: 20, width: 60, height: 20 }); // a signature
+  p1.drawText('Body text over the mark', { x: 120, y: 200, size: 12, font });
+  p1.drawImage(await doc.embedPng(logo), { x: 100, y: 150, width: 200, height: 133, opacity: 0.2 });
+  const p2 = doc.addPage([400, 400]);
+  p2.drawText('Second page', { x: 40, y: 360, size: 12, font });
+  p2.drawImage(await doc.embedPng(logo), { x: 100, y: 150, width: 200, height: 133, opacity: 0.2 }); // its own copy
+  const saved = await PDFDocument.load(await doc.save());
+  // a click on the text over the logo takes the logo, not the text
+  assert.equal(removeWatermark(saved, 0, 130, 204), 2);
+  const out = await savePdf(saved);
+  assert.equal(await images(out, 1), 1); // the signature stays
+  assert.equal(await images(out, 2), 0);
+  assert.deepEqual(await words(out, 1), ['Body text over the mark']);
+  assert.deepEqual(await words(out, 2), ['Second page']);
+});
+
+test('a see-through picture over the whole page is a watermark too; a scan filling the page is left to the image cleaner', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const p = doc.addPage([400, 400]);
+  p.drawText('Kept', { x: 40, y: 360, size: 12, font });
+  p.drawImage(await doc.embedPng(png(40, 40, [120, 120, 120, 40])), { x: 0, y: 0, width: 400, height: 400 });
+  const scan = doc.addPage([400, 400]);
+  scan.drawImage(await doc.embedPng(png(40, 40, [250, 250, 250])), { x: 0, y: 0, width: 400, height: 400 });
+  const saved = await PDFDocument.load(await doc.save());
+  // a click on the text under the overlay takes the overlay
+  assert.equal(removeWatermark(saved, 0, 44, 363), 1);
+  // no see-through parts: a scan, nothing removed here
+  assert.equal(removeWatermark(saved, 1, 200, 200), 0);
+  const out = await savePdf(saved);
+  assert.equal(await images(out, 1), 0);
+  assert.deepEqual(await words(out, 1), ['Kept']);
+  assert.equal(await images(out, 2), 1);
 });
