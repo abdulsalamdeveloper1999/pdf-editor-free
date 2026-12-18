@@ -99,11 +99,15 @@ export function cleanImageMark(rgba, W, H) {
     const fs = new Float32Array(len);
     for (let s = 0; s < count; s++) {
       let run = 0;
+      let gap = 0; // JPEG noise breaks a faint edge into pieces: a few px of paper don't end it
       for (let k = 0; k <= len; k++) {
         // content where the mark crosses the line doesn't end it
         const i = k < len ? at(s, k) : -1;
-        if (i >= 0 && kind[i]) run++;
+        if (i >= 0 && kind[i]) [run, gap] = [run + gap + 1, 0];
+        else if (i >= 0 && run && gap < 3) gap++;
         else {
+          k -= gap; // the run ended before the gap
+          gap = 0;
           if (run > len / 8) {
             let m = 0;
             for (let b = k - run; b < k; b++) if (kind[at(s, b)] === 1) fs[m++] = f[at(s, b)];
@@ -205,6 +209,45 @@ export function cleanImageMark(rgba, W, H) {
     if (!filled[i] && !done[c]) continue;
     for (let k = 0; k < 3; k++) rgba[i * 4 + k] = filled[i] ? fill[i * 3 + k] : paper[c * 3 + k];
     changed++;
+  }
+  // JPEG leaves a thin fringe, lighter or darker than the paper, around each
+  // stroke; hidden by the stroke, it shows once the stroke is gone. Paper
+  // pixels within 2 px of the mark that stray from the paper colour around
+  // them take it, unless content or a line is that close (its own edge).
+  const reachOf = (want, px) => {
+    let m = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (want(kind[i])) m[i] = 1;
+    for (let pass = 0; pass < px; pass++) {
+      const next = m.slice();
+      for (let i = 0; i < n; i++) if (m[i]) near(i, (j) => (next[j] = 1));
+      m = next;
+    }
+    return m;
+  };
+  // In flat paper or tint the mark and the band around it, where JPEG rings a
+  // few levels light and dark, take the paper colour from just beyond: the
+  // median of an 11x11 window, leaving out the band itself. Near content or
+  // a line the colours above stand, so edges stay where they are.
+  const band = reachOf((k) => k === 1, 3);
+  const nearContent = reachOf((k) => k === 2 || k === 3, 3);
+  const orig = rgba.slice();
+  const lumAt = (j) => (orig[j * 4] * 77 + orig[j * 4 + 1] * 150 + orig[j * 4 + 2] * 29) >> 8;
+  const around = [];
+  for (let i = 0; i < n; i++) {
+    if (!band[i] || nearContent[i] || kind[i] === 2 || kind[i] === 3) continue;
+    const x = i % W, y = (i / W) | 0;
+    around.length = 0;
+    for (let yy = Math.max(0, y - 5); yy <= Math.min(H - 1, y + 5); yy++)
+      for (let xx = Math.max(0, x - 5); xx <= Math.min(W - 1, x + 5); xx++) {
+        const j = yy * W + xx;
+        if (!band[j] && kind[j] === 0) around.push(j);
+      }
+    if (around.length < 12) continue;
+    around.sort((p, q) => lumAt(p) - lumAt(q));
+    const m = around[around.length >> 1];
+    if (kind[i] === 0 && Math.abs(lumAt(i) - lumAt(m)) <= 1) continue;
+    for (let k = 0; k < 3; k++) rgba[i * 4 + k] = orig[m * 4 + k];
+    if (kind[i] === 0) changed++;
   }
   return changed;
 }

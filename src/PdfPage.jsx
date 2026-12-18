@@ -349,6 +349,7 @@ export default function PdfPage({
   onRemoveAdd,
   values,
   onField,
+  outline, // boxes (page space) of the watermark being reviewed
 }) {
   const canvasRef = useRef(null);
   const draftRef = useRef(null);
@@ -418,6 +419,11 @@ export default function PdfPage({
           );
         })}
       </div>
+
+      {outline?.map((b, k) => {
+        const r = screenBox(vp, [[b.left, b.bottom], [b.right, b.top]]);
+        return <div key={k} className="mark-region" style={{ left: r.left, top: r.top, width: r.width, height: r.height }} />;
+      })}
 
       {p.fields.map((f) => (
         <Field key={f.id} f={f} vp={vp} value={values[f.name] ?? f.value} onField={onField} />

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PDFDocument, StandardFonts, degrees, grayscale } from 'pdf-lib';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { findPictureMark, findWatermark, removeWatermark, wipedBy } from './redact.js';
+import { findWatermark, removeWatermark, wipedBy } from './redact.js';
 import { savePdf } from './pdf.js';
 
 const words = async (bytes, n) =>
@@ -198,7 +198,7 @@ test('a see-through picture over the whole page is a watermark too; a scan filli
 });
 
 // a page whose content is `src`, with Helvetica as /F1 and extra resources
-import { PDFName, PDFDict, PDFArray, PDFString, decodePDFRawStream } from 'pdf-lib';
+import { PDFName, PDFArray, PDFString, decodePDFRawStream } from 'pdf-lib';
 const rawPage = async (doc, src, res = {}) => {
   const p = doc.addPage([400, 400]);
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -316,19 +316,3 @@ test('a pattern-filled overlay and a picture written into the content are waterm
   assert.deepEqual(await words(await savePdf(saved), 2), ['Keep me']);
 });
 
-test('the banner finds a see-through picture laid over every page, not a small letterhead logo', async () => {
-  const doc = await PDFDocument.create();
-  const logo = await doc.embedPng(png(40, 40, [30, 90, 200, 255]));
-  const mark = await doc.embedPng(png(60, 60, [30, 90, 200, 60]));
-  for (let i = 0; i < 3; i++) {
-    const p = doc.addPage([400, 400]);
-    p.drawImage(logo, { x: 10, y: 350, width: 40, height: 40 });
-    if (i) p.drawImage(mark, { x: 50, y: 50, width: 300, height: 300 });
-  }
-  const saved = await PDFDocument.load(await doc.save());
-  const found = findPictureMark(saved);
-  assert.deepEqual([found.pages, found.pageIndex, found.x, found.y], [2, 1, 200, 200]);
-  assert.equal(removeWatermark(saved, found.pageIndex, found.x, found.y), 2);
-  assert.equal(findPictureMark(saved), null);
-  for (const n of [1, 2, 3]) assert.equal(await images(await savePdf(saved), n), 1); // the letterhead logo stays
-});

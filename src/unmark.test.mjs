@@ -87,3 +87,38 @@ test('cleanImageMarks rewrites the page image in the PDF', async () => {
   const i = (y * W + x) * 3;
   assert.ok(near([data[i], data[i + 1], data[i + 2]], PAPER), 'mark gone from the stored pixels');
 });
+
+test('on a JPEG page the edge of a tinted band stays, and no JPEG fringe is left where the mark was', async () => {
+  const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+  const [w, h] = [800, 1000];
+  const draw = (marked) => {
+    const c = createCanvas(w, h), g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+    g.fillStyle = '#eef3f8'; g.fillRect(0, 200, w, 120);
+    const img = g.getImageData(0, 0, w, h), px = img.data;
+    if (marked)
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const u = (x + 2 * y) % 140, v = (2 * x - y + 4000) % 90;
+        if (u < 10 && v < 60) { const i = (y * w + x) * 4; for (let k = 0; k < 3; k++) px[i + k] = Math.round(px[i + k] * 0.68 + [150, 160, 175][k] * 0.32); }
+      }
+    g.putImageData(img, 0, 0);
+    return c;
+  };
+  const decode = async (c) => {
+    const d = createCanvas(w, h), g = d.getContext('2d');
+    g.drawImage(await loadImage(c.encodeSync('jpeg', 92)), 0, 0);
+    return g.getImageData(0, 0, w, h).data;
+  };
+  const truth = await decode(draw(false)), got = await decode(draw(true));
+  assert.ok(cleanImageMark(got, w, h) > 0);
+  const L = (p, i) => 0.3 * p[i] + 0.59 * p[i + 1] + 0.11 * p[i + 2];
+  // the rows along the band's edges, where the cleaner used to paint the tint white
+  let wrong = 0;
+  for (const y of [198, 199, 200, 201, 318, 319, 320, 321])
+    for (let x = 0; x < w; x++) if (Math.abs(L(got, (y * w + x) * 4) - L(truth, (y * w + x) * 4)) > 6) wrong++;
+  assert.ok(wrong < 0.02 * 8 * w, `${wrong} edge pixels off by more than 6 levels`);
+  // and the JPEG fringe around the removed strokes doesn't stay behind as specks
+  let specks = 0;
+  for (let i = 0; i < got.length; i += 4) if (L(truth, i) > 225 && Math.abs(L(got, i) - L(truth, i)) > 6) specks++;
+  assert.ok(specks < 0.0008 * w * h, `${specks} paper pixels off by more than 6 levels`);
+});

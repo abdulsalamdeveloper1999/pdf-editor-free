@@ -16,8 +16,10 @@ import { encryptPdf } from "./encrypt";
 import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
-import { cleanImageMarks, findPictureMark, findText, findWatermark, redact, removeTagged, removeWatermark, scrubStrings, wipedBy } from "./redact";
-import { blackenJpeg, rgbaJpeg } from "./jpeg";
+import { cleanImageMarks, findText, findWatermark, redact, removeWatermark, scrubStrings, wipedBy } from "./redact";
+import { analyseWatermarks, removeDetection } from "./watermarks";
+import WatermarkPanel from "./WatermarkPanel";
+import { blackenJpeg } from "./jpeg";
 import { savePdf } from "./pdf";
 import { countMatches, replaceMatches } from "./text";
 import { editFor, readPage, writeEdits } from "./edits";
@@ -306,11 +308,11 @@ export default function App() {
     try {
       for (const [k, p] of scanned.entries()) {
         setStatus(`Reading scanned page ${p.num} (${k + 1} of ${scanned.length})…`);
-        const { items, styles, marked } = await ocrPage(p.page, p.num);
+        const { items, styles } = await ocrPage(p.page, p.num);
         if (seq !== opened.current) return 0;
         setPages((prev) =>
           prev.map((q) =>
-            q.num === p.num ? { ...q, items: mergeOcr(q.items, items), styles: { ...q.styles, ...styles }, marked } : q,
+            q.num === p.num ? { ...q, items: mergeOcr(q.items, items), styles: { ...q.styles, ...styles } } : q,
           ),
         );
       }
@@ -377,23 +379,34 @@ export default function App() {
   const textOf = useCallback((it) => edits[it.id] ?? it.str, [edits]);
   // gone once removed (its text leaves allItems), back on Undo
   const mark = useMemo(() => findWatermark(allItems), [allItems]);
-  // watermarks a PDF tool tagged as such (layers, artifacts, annotations; a
-  // click anywhere removes them) and pictures laid over the pages: the banner
-  // offers them too
-  const [found, setFound] = useState({ tagged: 0, picture: null });
+  // Every watermark in the file (see watermarks.js), checked once per file in
+  // the background; the panel lists them and removes them on request.
+  const [scan, setScan] = useState({ state: "idle", items: [], signed: false, done: 0, total: 0 });
+  const [marksOpen, setMarksOpen] = useState(false);
+  const [focusMark, setFocusMark] = useState(null);
+  const [before, setBefore] = useState(false); // the pages as they were, to compare
   useEffect(() => {
     if (!docId) return;
     let live = true;
-    PDFDocument.load(original.current)
-      .then((d) => live && setFound({ tagged: removeTagged(d, undefined, true), picture: findPictureMark(d) }))
-      .catch(() => live && setFound({ tagged: 0, picture: null }));
+    setScan({ state: "running", items: [], signed: false, done: 0, total: 0 });
+    setFocusMark(null);
+    (async () => {
+      try {
+        const doc = await PDFDocument.load(original.current);
+        const r = await analyseWatermarks(doc, { getDocument, onProgress: (done, total) => live && setScan((v) => ({ ...v, done, total })) });
+        if (live) setScan({ state: "done", ...r });
+      } catch (err) {
+        if (live) setScan({ state: "failed", items: [], signed: false, error: err.message });
+      }
+    })();
     return () => void (live = false);
   }, [docId, pages.length]);
-  const anyRemoved = watermarks.some((w) => !w.image);
-  const taggedLeft = found.tagged > 0 && !anyRemoved;
-  const picture = !anyRemoved && found.picture;
-  // scanned pages whose picture carries a watermark, not yet cleaned
-  const imageMarked = pages.filter((p) => p.marked && !watermarks.some((w) => w.image && w.pageIndex === p.num - 1)).map((p) => p.num - 1);
+  useEffect(() => {
+    if (!marksOpen) setBefore(false);
+  }, [marksOpen]);
+  const removedMarks = new Set(watermarks.filter((w) => w.id).map((w) => w.id));
+  const pendingMarks = scan.items.filter((it) => !removedMarks.has(it.id));
+  const focused = scan.items.find((it) => it.id === focusMark);
   // a tap on the page must not open a slanted watermark copy for editing;
   // the banner removes them, level text with the same words stays editable
   const inMark = (it) =>
@@ -451,7 +464,8 @@ export default function App() {
     if (redactions.length || redactTerms.length || watermarks.length) {
       const doc = await PDFDocument.load(bytes);
       for (const w of watermarks)
-        if (w.image) await cleanImageMarks(doc, w.pageIndex, { getDocument, jpeg: rgbaJpeg });
+        if (w.spec) await removeDetection(doc, w.spec, { getDocument });
+        else if (w.image) await cleanImageMarks(doc, w.pageIndex, { getDocument });
         else removeWatermark(doc, w.pageIndex, w.x, w.y);
       cut = (await redact(doc, redactions, { jpeg: blackenJpeg, getDocument })).failed;
       // a searched-for term also goes from bookmarks, metadata and the like
@@ -564,6 +578,40 @@ export default function App() {
     } catch (err) {
       setStatus(`Could not remove the watermark — ${err.message}`);
     }
+  }
+  // Removes watermarks the analysis found. A possible security mark, or a
+  // signed file, asks first; the user says they may change the document.
+  async function removeMarks(list) {
+    list = list.filter((it) => !it.unreliable && !removedMarks.has(it.id));
+    if (!list.length) return;
+    const risky = list.filter((it) => it.caution);
+    if (risky.length || scan.signed) {
+      const why = [scan.signed && "This file is digitally signed: removing anything will break the signature.", ...risky.map((it) => `${it.label}: ${it.caution}`)];
+      if (!confirm(`${why.filter(Boolean).join("\n\n")}\n\nOnly remove it if you own this document or are allowed to change it. Remove anyway?`)) return;
+    }
+    try {
+      const doc = await PDFDocument.load(await currentBytes());
+      const entries = [];
+      for (const it of list) {
+        const cut = [];
+        // pixels are cleaned when the file is built; the rest is tried now, so a miss says so
+        const n = it.spec.kind === "raster" ? 1 : await removeDetection(doc, it.spec, { getDocument, cut });
+        if (n) entries.push({ id: it.id, spec: it.spec, cut });
+      }
+      if (!entries.length) return setStatus("Nothing to remove — that watermark was already edited away");
+      setStatus("");
+      change((d) => ({ ...d, watermarks: [...d.watermarks, ...entries] }));
+      setToast({ text: entries.length === 1 ? "Watermark removed" : `${entries.length} watermarks removed`, at: Date.now(), entry: entries[0] });
+    } catch (err) {
+      setStatus(`Could not remove the watermark — ${err.message}`);
+    }
+  }
+  // outlines a watermark and brings its first page into view
+  function showMark(it) {
+    setFocusMark(it.id);
+    const k = order.findIndex((o) => it.pages.includes(o.i));
+    if (k >= 0) document.querySelector(`[data-page="${k + 1}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (compact) setMarksOpen(false);
   }
   // The new text or comment is done: it becomes a change if anything was typed.
   function onDraft(text) {
@@ -1035,6 +1083,7 @@ export default function App() {
       setSheet(true);
       requestAnimationFrame(() => findRef.current?.select());
     }
+    else if (e.key === "Escape" && marksOpen) setMarksOpen(false);
     else if (e.key === "Escape" && sheet) setSheet(false);
     else if (e.key === "Escape" && compact && showPages) setShowPages(false);
     else if (e.key === "Escape" && (mode || selected)) {
@@ -1060,7 +1109,7 @@ export default function App() {
     { id: "comment", label: "Comment", icon: "comment", hint: "Click where the note goes, then type it." },
     { id: "copy", label: "Copy area", icon: "copy", hint: "Drag a box around the part of the page to copy." },
     { id: "paste", label: "Paste", icon: "paste", off: !clip, hint: "Click the page to paste the copied area." },
-    { id: "watermark", label: "Watermark", icon: "watermark", hint: "Click a watermark to remove it from all pages." },
+    { id: "watermark", label: "Watermark", icon: "watermark", hint: "Click a watermark to remove it from all pages, or review the ones found." },
     { id: "redact", label: "Redact", icon: "redact", hint: "Drag over content to remove it permanently on export." },
   ];
   // on a touch screen the hints say tap, not click
@@ -1075,12 +1124,13 @@ export default function App() {
         setSelected(null);
         if (t.pick) t.pick();
         else setMode(t.id);
+        if (t.id === "watermark") setMarksOpen(true);
       }}>
       <Icon name={t.icon} /> {t.label}
     </button>
   );
   const revert = () => change(() => ({ ...EMPTY, order: Array.from({ length: baseCount.current }, (_, i) => ({ i, rot: 0 })) }));
-  const modalPanel = hasPages && compact && (showPages || sheet);
+  const modalPanel = hasPages && compact && (showPages || sheet || marksOpen);
   const pagesButton = (
     <button className="ghost pages-toggle" aria-expanded={showPages} aria-label="Show pages" onClick={() => setShowPages(!showPages)}>
       <Icon name="pages" /> {compact ? `${current} / ${order.length}` : "Pages"}
@@ -1268,33 +1318,24 @@ export default function App() {
           </div>
         </dialog>
       )}
-      {hasPages && !mode && !image &&
-          (mark || taggedLeft || picture || imageMarked.length > 0) && skipMark !== docId && (
-            <div className="notice" inert={modalPanel}>
-              <Icon name="watermark" />
-              <span>
-                {mark ? (
-                  <>Watermark found: <b>“{mark.text}”</b> on {mark.pages} page{mark.pages === 1 ? "" : "s"}</>
-                ) : taggedLeft ? (
-                  <>Watermark found in this file</>
-                ) : picture ? (
-                  <>Watermark picture found on {picture.pages} page{picture.pages === 1 ? "" : "s"}</>
-                ) : (
-                  <>Watermark found in the scanned image of {imageMarked.length} page{imageMarked.length === 1 ? "" : "s"}</>
-                )}
-              </span>
-              <button className="primary" onClick={() => (mark ? pickWatermark(mark.pageIndex, mark.x, mark.y) : taggedLeft ? pickWatermark(0, 0, 0) : picture ? pickWatermark(picture.pageIndex, picture.x, picture.y) : removeImageMarks(imageMarked))}>
-                Remove it
-              </button>
-              <button className="ghost icon-only" onClick={() => setSkipMark(docId)} aria-label="Dismiss">
-                <Icon name="close" />
-              </button>
-            </div>
-          )}
+      {hasPages && !mode && !image && !marksOpen && pendingMarks.length > 0 && skipMark !== docId && (
+        <div className="notice" inert={modalPanel}>
+          <Icon name="watermark" />
+          <span>
+            {pendingMarks.length} watermark{pendingMarks.length === 1 ? "" : "s"} found
+          </span>
+          <button className="primary" onClick={() => setMarksOpen(true)}>
+            Review
+          </button>
+          <button className="ghost icon-only" onClick={() => setSkipMark(docId)} aria-label="Dismiss">
+            <Icon name="close" />
+          </button>
+        </div>
+      )}
 
       <div className="body">
         {hasPages && modalPanel && (
-          <button className="scrim" tabIndex={-1} aria-label="Close panel" onClick={() => { setShowPages(false); setSheet(false); }} />
+          <button className="scrim" tabIndex={-1} aria-label="Close panel" onClick={() => { setShowPages(false); setSheet(false); setMarksOpen(false); }} />
         )}
         {hasPages && showPages && (
           <nav className="thumbs" aria-label="Pages">
@@ -1331,7 +1372,8 @@ export default function App() {
             return (
             <PdfPage
               key={o.i}
-              p={p}
+              p={before && basePages.current[o.i] ? { ...p, page: basePages.current[o.i] } : p}
+              outline={focused && !removedMarks.has(focused.id) && !before && (marksOpen || compact) ? focused.regions[o.i] : null}
               at={k + 1}
               rot={o.rot}
               scale={SCALE * zoom}
@@ -1408,6 +1450,24 @@ export default function App() {
           )}
         </main>
 
+        {hasPages && marksOpen && (
+          <WatermarkPanel
+            scan={scan}
+            removed={removedMarks}
+            focus={focusMark}
+            onFocus={showMark}
+            onRemove={removeMarks}
+            before={before}
+            onBefore={setBefore}
+            onTap={() => {
+              setMode("watermark");
+              if (compact) setMarksOpen(false);
+            }}
+            onClose={() => setMarksOpen(false)}
+            Icon={Icon}
+            compact={compact}
+          />
+        )}
         {hasPages && sheet && (
           <aside className="panel" aria-label="Find, replace and download options">
             <section>

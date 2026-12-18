@@ -486,3 +486,27 @@ button.plan { height: auto; background: none; font: inherit; }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; transition: none !important; }
 }
+
+/* watermark review */
+.marks .note { margin: 0; font-size: 13px; color: var(--muted); }
+.marks .note.warn { color: var(--danger); display: flex; gap: 6px; align-items: flex-start; }
+.mark-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.mark-list li { border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: grid; gap: 6px; }
+.mark-list li.on { border-color: var(--accent); background: var(--accent-soft); }
+.mark-list li.gone { opacity: .6; }
+.mark-pick { all: unset; cursor: pointer; display: grid; gap: 3px; min-width: 0; }
+.mark-pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.mark-pick b { font-weight: 600; overflow-wrap: anywhere; }
+.mark-pick small { color: var(--muted); font-variant-numeric: tabular-nums; }
+.chip { justify-self: start; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 99px; background: var(--sunk); color: var(--muted); }
+.chip.kind-tagged, .chip.kind-image, .chip.kind-flattened { color: var(--accent); background: var(--accent-soft); }
+.caution, .unreliable { margin: 0; font-size: 12px; }
+.caution { color: var(--danger); }
+.unreliable { color: var(--muted); }
+.mark-remove { justify-self: start; }
+.mark-done { font-size: 12px; color: var(--accent); font-weight: 600; }
+.mark-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.compare { display: inline-flex; align-self: start; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.compare button { border: 0; border-radius: 0; }
+.compare button.on { background: var(--accent); color: var(--accent-ink); }
+.mark-region { position: absolute; pointer-events: none; outline: 2px solid #e8590c; background: rgb(232 89 12 / .12); border-radius: 2px; }
