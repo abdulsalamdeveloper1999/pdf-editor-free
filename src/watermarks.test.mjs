@@ -209,6 +209,7 @@ test('a faint vector watermark on every page is found and removed; table shading
   const r = await analyseWatermarks(saved);
   assert.deepEqual(kinds(r), ['vector']);
   assert.deepEqual(r.items[0].pages, [0, 1]);
+  assert.equal(r.items[0].oneByOne, true); // solid light shape: could be a logo, kept out of Remove all
   assert.equal(await removeDetection(saved, r.items[0].spec), 2);
   assert.deepEqual(kinds(await analyseWatermarks(await reload(saved))), []);
   assert.deepEqual(await words(await savePdf(saved), 2), ['Keep this line of the letter']);

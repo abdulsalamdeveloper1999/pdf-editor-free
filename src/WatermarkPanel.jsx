@@ -19,9 +19,9 @@ function pageList(pages) {
   return runs ? `pages ${n[0]}–${n.at(-1)}` : `pages ${n.slice(0, 6).join(", ")}${n.length > 6 ? "…" : ""}`;
 }
 
-export default function WatermarkPanel({ scan, working, removed, focus, onFocus, onRemove, before, onBefore, onTap, onClose, Icon, compact }) {
+export default function WatermarkPanel({ scan, working, removed, focus, onFocus, onRemove, onRestore, before, onBefore, onTap, onClose, Icon, compact }) {
   const open = scan.items.filter((it) => !removed.has(it.id));
-  const removable = open.filter((it) => !it.unreliable);
+  const removable = open.filter((it) => !it.unreliable && !it.oneByOne);
   const done = scan.items.length - open.length;
   return (
     <aside className="panel marks" aria-label="Watermarks">
@@ -44,6 +44,11 @@ export default function WatermarkPanel({ scan, working, removed, focus, onFocus,
             <Icon name="shield" /> This file is digitally signed. Removing anything from it will break the signature.
           </p>
         )}
+        {scan.state === "done" && scan.items.length > 0 && (
+          <p className="note" role="status">
+            Scan finished: {scan.items.length} found
+          </p>
+        )}
         {scan.state === "done" && !scan.items.length && (
           <p className="note">No watermarks found. If you can see one, choose Tap one on the page below.</p>
         )}
@@ -62,8 +67,14 @@ export default function WatermarkPanel({ scan, working, removed, focus, onFocus,
                   </button>
                   {it.caution && !gone && <p className="caution">{it.caution}</p>}
                   {it.unreliable && <p className="unreliable">Can't be removed reliably: {it.unreliable}</p>}
+                  {it.oneByOne && !gone && <p className="caution">Could be a logo, so Remove all leaves it. Check it before removing.</p>}
                   {gone ? (
-                    <span className="mark-done">Removed</span>
+                    <>
+                      <span className="mark-done">Removed</span>
+                      <button className="mark-remove" disabled={working} onClick={() => onRestore(it)}>
+                        Restore
+                      </button>
+                    </>
                   ) : (
                     !it.unreliable && (
                       <button className="mark-remove" disabled={working} onClick={() => onRemove([it])}>
@@ -94,7 +105,7 @@ export default function WatermarkPanel({ scan, working, removed, focus, onFocus,
             </button>
           </div>
         )}
-        {done > 0 && <p className="note">Check the pages, then download. Undo brings any watermark back.</p>}
+        {done > 0 && <p className="note">Check the pages, then download. Restore brings any watermark back.</p>}
       </section>
     </aside>
   );
