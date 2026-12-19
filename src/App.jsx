@@ -312,14 +312,15 @@ export default function App() {
         setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}, ${scanned} scanned (read with OCR)`);
     } catch (err) {
       if (seq !== opened.current) return;
+      let why = err.message;
       try {
         const open = err.name === "PasswordException" && (await unlock(copy, fileName));
         if (open) return load(open, fileName, now, tool);
         if (open === null) return setStatus("");
       } catch (e) {
-        err = e;
+        why = e.message;
       }
-      setStatus(`Could not open this PDF — ${err.message}`);
+      setStatus(`Could not open this PDF — ${why}`);
     }
   }
 
