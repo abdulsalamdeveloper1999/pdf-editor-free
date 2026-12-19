@@ -96,8 +96,8 @@ export default function Paywall({ onClose, onUnlocked }) {
       {native && (
         <p className="fine">
           Monthly and Yearly renew automatically until you cancel in Settings › Apple ID › Subscriptions, at least 24 hours
-          before the period ends. Payment is charged to your Apple ID. <a href="/terms.html" target="_blank">Terms</a> ·{" "}
-          <a href="/privacy.html" target="_blank">Privacy</a> ·{" "}
+          before the period ends. Payment is charged to your Apple ID. <a href="https://pdfowner.com/terms" target="_blank" rel="noreferrer">Terms</a> ·{" "}
+          <a href="https://pdfowner.com/privacy" target="_blank" rel="noreferrer">Privacy</a> ·{" "}
           <button className="link" disabled={busy} onClick={() => store(restoreStore, "restore")}>
             Restore purchases
           </button>
