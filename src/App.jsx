@@ -17,7 +17,7 @@ import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
 import { findText, findWatermark, redact, scrubStrings, wipedBy } from "./redact";
-import { analyseWatermarks } from "./watermarks";
+import { scanMarks } from "./scan-marks";
 import { stripMarks } from "./strip-marks";
 import WatermarkPanel from "./WatermarkPanel";
 import { blackenJpeg } from "./jpeg";
@@ -465,8 +465,7 @@ export default function App() {
       try {
         await shown.current.done;
         if (!live) return;
-        const doc = await PDFDocument.load(original.current);
-        const r = await analyseWatermarks(doc, { getDocument, onProgress: (done, total) => live && setScan((v) => ({ ...v, done, total })) });
+        const r = await scanMarks(original.current, { getDocument, onProgress: (done, total) => live && setScan((v) => ({ ...v, done, total })) });
         if (live) setScan({ state: "done", ...r });
       } catch (err) {
         if (live) setScan({ state: "failed", items: [], signed: false, error: err.message });

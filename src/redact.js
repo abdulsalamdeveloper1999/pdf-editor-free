@@ -13,7 +13,7 @@
 // usually decoration).
 // Text stored outside pages (bookmarks, metadata...) is scrubbed by
 // scrubStrings when the redaction is by search text.
-import { cleanImageMark } from "./unmark.js";
+import { cleanPixels } from "./clean-pixels.js";
 import {
   PDFArray,
   PDFDict,
@@ -659,7 +659,9 @@ export async function renderImage(ctx, xo, W, H, getDocument, scale = 1) {
     const [w, h] = [Math.max(1, Math.round(W * scale)), Math.max(1, Math.round(H * scale))];
     const { canvas, context } = pdf.canvasFactory.create(w, h);
     await pg.render({ canvasContext: context, canvas, viewport: pg.getViewport({ scale: w / W }), background: "white" }).promise;
-    return context.getImageData(0, 0, w, h).data;
+    const px = context.getImageData(0, 0, w, h).data;
+    canvas.width = canvas.height = 0; // up to 8 MB, freed now rather than when collected
+    return px;
   } finally {
     await task.destroy();
   }
@@ -750,7 +752,7 @@ export async function cleanImageMarks(doc, pageIndex, { getDocument, only = null
     if (at && !(a && a.left <= at.x && at.x <= a.right && a.bottom <= at.y && at.y <= a.top)) continue;
     const before = await renderImage(ctx, xo, W, H, getDocument);
     const rgba = before.slice();
-    if (!cleanImageMark(rgba, W, H)) continue;
+    if (!(await cleanPixels(rgba, W, H))) continue;
     // ponytail: the picture's box stands for where it is drawn, so a turned or skewed scan maps the tap roughly
     if (at && !changedNear(before, rgba, W, H, ((at.x - a.left) / (a.right - a.left)) * W, ((a.top - at.y) / (a.top - a.bottom)) * H)) continue;
     const d = xo.dict;

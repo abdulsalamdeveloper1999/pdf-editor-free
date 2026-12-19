@@ -25,7 +25,7 @@ import {
   renderImage,
   slanted,
 } from "./redact.js";
-import { cleanImageMark } from "./unmark.js";
+import { cleanPixels } from "./clean-pixels.js";
 
 // shown from this score; below it, too likely to be the document's own content
 export const MIN_CONFIDENCE = 0.5;
@@ -73,6 +73,15 @@ export function isSigned(doc) {
  * (left out of Remove all), spec }.
  */
 export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
+  const { items, drawn } = await contentMarks(doc, { onProgress });
+  if (getDocument) items.push(...(await rasterMarks(doc, getDocument, drawn)));
+  return shapeMarks(items, isSigned(doc));
+}
+
+// What analyseWatermarks finds in the pages' content (everything but marks
+// painted into page images), unshaped; `drawn[key][page]` is where each
+// picture is first drawn on a page (plain data, so it leaves a worker).
+export async function contentMarks(doc, { onProgress } = {}) {
   const pages = doc.getPages();
   const fontCache = new Map();
   const keys = new Map(); // picture -> imageKey, worked out once
@@ -280,9 +289,15 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
     });
   }
 
-  if (getDocument) items.push(...(await rasterMarks(doc, getDocument, pictures)));
+  const drawn = {};
+  for (const [k, p] of pictures)
+    for (const regions of [p.solid.regions, p.faint.regions])
+      for (const [i, list] of Object.entries(regions)) (drawn[k] ??= {})[i] ??= list[0];
+  return { items, drawn };
+}
 
-  const signed = isSigned(doc);
+// The finds ranked, the unsure dropped, each given an id.
+export function shapeMarks(items, signed) {
   return {
     signed,
     items: items
@@ -298,8 +313,8 @@ const CHECK_PIXELS = 2e6;
 const BILEVEL = ["/JBIG2Decode", "/CCITTFaxDecode"];
 
 // Page-sized pictures with a mark painted into their pixels.
-// `pictures`: where the scan above saw each picture drawn
-async function rasterMarks(doc, getDocument, pictures) {
+// `drawn`: contentMarks' picture boxes, if at hand
+export async function rasterMarks(doc, getDocument, drawn) {
   const found = new Map(); // image key -> item
   for (const i of doc.getPages().keys()) {
     for (const [, xo, W, H] of pagePictures(doc, i)) {
@@ -323,7 +338,7 @@ async function rasterMarks(doc, getDocument, pictures) {
       }
       const [w, h] = [Math.max(1, Math.round(W * scale)), Math.max(1, Math.round(H * scale))];
       const before = rgba.slice();
-      const changed = cleanImageMark(rgba, w, h);
+      const changed = await cleanPixels(rgba, w, h);
       if (!changed) continue;
       const share = changed / (w * h);
       found.set(key, {
@@ -344,8 +359,7 @@ async function rasterMarks(doc, getDocument, pictures) {
     // outline the changed areas where the picture is drawn on each page
     const regions = {};
     for (const i of it.pages) {
-      const p = pictures.get(it.key);
-      const draw = (p?.solid.regions[i] ?? p?.faint.regions[i])?.[0] ?? pictureBox(doc, i, it.key);
+      const draw = drawn?.[it.key]?.[i] ?? pictureBox(doc, i, it.key);
       if (draw) for (const t of it.tiles) regions[i] = [...(regions[i] ?? []), { left: draw.left + t.x0 * (draw.right - draw.left), right: draw.left + t.x1 * (draw.right - draw.left), top: draw.top - t.y0 * (draw.top - draw.bottom), bottom: draw.top - t.y1 * (draw.top - draw.bottom) }];
     }
     items.push({ kind: it.kind, label: it.label, confidence: it.confidence, pages: it.pages, regions, unreliable: it.unreliable, spec: { kind: "raster", key: it.key, pages: [...it.pages] } });
