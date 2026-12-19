@@ -68,7 +68,8 @@ export function isSigned(doc) {
  * pixel check of page-sized pictures; without it that check is skipped.
  * onProgress(done, total) reports pages. Returns { signed, items }, items
  * sorted by confidence: { id, kind, label, confidence, pages, regions
- * (pageIndex -> [{ left, bottom, right, top }]), caution, unreliable, spec }.
+ * (pageIndex -> [{ left, bottom, right, top }]), caution, unreliable, oneByOne
+ * (left out of Remove all), spec }.
  */
 export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
   const pages = doc.getPages();
@@ -238,6 +239,7 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
       pages: s.pages,
       regions: s.regions,
       caution: s.fine >= FINE_LINE.paths ? "A fine-line pattern like this is often a security background." : null,
+      oneByOne: f.ca >= 1, // a solid light shape is often the letterhead logo
       spec: { kind: "bytes", bytes: s.bytes },
     });
   }

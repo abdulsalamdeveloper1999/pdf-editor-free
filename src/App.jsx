@@ -407,9 +407,10 @@ export default function App() {
     })();
     return () => void (live = false);
   }, [docId, pages.length]);
+  // on phones the sheet covers the pages, so Before shows them with it closed
   useEffect(() => {
-    if (!marksOpen) setBefore(false);
-  }, [marksOpen]);
+    if (!marksOpen && !compact) setBefore(false);
+  }, [marksOpen, compact]);
   const removedMarks = new Set(watermarks.filter((w) => w.id).map((w) => w.id));
   const pendingMarks = scan.items.filter((it) => !removedMarks.has(it.id));
   const focused = scan.items.find((it) => it.id === focusMark);
@@ -1495,8 +1496,16 @@ export default function App() {
               if (compact) setMarksOpen(false); // the sheet covers the progress bar and toast on phones
               removeMarks(list);
             }}
+            onRestore={(it) => {
+              if (compact) setMarksOpen(false);
+              change((d) => ({ ...d, watermarks: d.watermarks.filter((w) => w.id !== it.id) }));
+              setWorking({ text: "Updating the pages…" });
+            }}
             before={before}
-            onBefore={setBefore}
+            onBefore={(v) => {
+              setBefore(v);
+              if (v && compact) setMarksOpen(false);
+            }}
             onTap={() => {
               setMode("watermark");
               if (compact) setMarksOpen(false);
@@ -1649,7 +1658,13 @@ export default function App() {
           )}
         </div>
       )}
-      {toast && (
+      {before && !marksOpen && !working && (
+        <div className="toast" role="status">
+          Showing the original
+          <button onClick={() => setBefore(false)}>Show edited</button>
+        </div>
+      )}
+      {toast && !(before && !marksOpen) && (
         <div className="toast" role="status" key={toast.at}>
           {toast.text}
           <button
