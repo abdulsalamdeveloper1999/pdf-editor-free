@@ -303,16 +303,22 @@ function Bar({ at, below, children }) {
   );
 }
 
+// Done ends it by blurring it, as a tap elsewhere does; pressing Done mustn't blur it first
 const Note = ({ text, onDone }) => (
-  <textarea
-    className="note-text"
-    autoFocus
-    defaultValue={text}
-    placeholder="Write a comment"
-    rows={3}
-    onBlur={(e) => onDone(e.target.value)}
-    onKeyDown={(e) => e.key === "Escape" && e.currentTarget.blur()}
-  />
+  <>
+    <textarea
+      className="note-text"
+      autoFocus
+      defaultValue={text}
+      placeholder="Write a comment"
+      rows={3}
+      onBlur={(e) => onDone(e.target.value)}
+      onKeyDown={(e) => e.key === "Escape" && e.currentTarget.blur()}
+    />
+    <button className="primary" onPointerDown={(e) => e.preventDefault()} onClick={(e) => e.currentTarget.previousElementSibling.blur()}>
+      Done
+    </button>
+  </>
 );
 
 // A form field, filled in place.
@@ -586,6 +592,17 @@ export default function PdfPage({
             if (sel?.[4] !== e.pointerId) return;
             setSel(null);
             const r = [sel[0], sel[1], ...local(e)]; // the end point from this event, not the last render
+            // a highlight swiped flat along a line takes the height of the text it crosses
+            if (mode === "highlight" && Math.abs(r[3] - r[1]) <= 3) {
+              const box = e.currentTarget.parentElement.getBoundingClientRect();
+              const y = (r[1] + r[3]) / 2;
+              const [l, rt] = [Math.min(r[0], r[2]), Math.max(r[0], r[2])];
+              const on = [...e.currentTarget.parentElement.querySelectorAll(".tx")]
+                .map((el) => el.getBoundingClientRect())
+                .map((b) => [b.left - box.left, b.top - box.top, b.right - box.left, b.bottom - box.top])
+                .filter(([x0, y0, x1, y1]) => y0 <= y && y <= y1 && x0 < rt && x1 > l);
+              if (on.length) [r[1], r[3]] = [Math.min(...on.map((b) => b[1])), Math.max(...on.map((b) => b[3]))];
+            }
             if (Math.abs(r[2] - r[0]) > 3 && Math.abs(r[3] - r[1]) > 3) onArea(r);
           }}
         >

@@ -19,10 +19,10 @@ function pageList(pages) {
   return runs ? `pages ${n[0]}–${n.at(-1)}` : `pages ${n.slice(0, 6).join(", ")}${n.length > 6 ? "…" : ""}`;
 }
 
-export default function WatermarkPanel({ scan, working, removed, focus, onFocus, onRemove, onRestore, before, onBefore, onTap, onClose, grab, Icon, compact }) {
+export default function WatermarkPanel({ scan, working, removed, tapped, focus, onFocus, onRemove, onRestore, before, onBefore, onTap, onClose, grab, Icon, compact }) {
   const open = scan.items.filter((it) => !removed.has(it.id));
   const removable = open.filter((it) => !it.unreliable && !it.oneByOne);
-  const done = scan.items.length - open.length;
+  const done = scan.items.length - open.length + tapped;
   return (
     <aside className="panel marks" aria-label="Watermarks">
       <section>
@@ -87,6 +87,11 @@ export default function WatermarkPanel({ scan, working, removed, focus, onFocus,
             })}
           </ul>
         )}
+        {tapped > 0 && (
+          <p className="note" role="status">
+            {tapped} removed with Tap one. Undo brings {tapped === 1 ? "it" : "them"} back.
+          </p>
+        )}
         <div className="mark-actions">
           {removable.length > 1 && (
             <button className="primary" disabled={working} onClick={() => onRemove(removable)}>
@@ -105,7 +110,7 @@ export default function WatermarkPanel({ scan, working, removed, focus, onFocus,
             </button>
           </div>
         )}
-        {done > 0 && <p className="note">Check the pages, then download. Restore brings any watermark back.</p>}
+        {done > tapped && <p className="note">Check the pages, then download. Restore brings any watermark back.</p>}
       </section>
     </aside>
   );

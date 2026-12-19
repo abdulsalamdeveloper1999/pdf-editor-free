@@ -285,6 +285,10 @@ main {
 .add.highlight { pointer-events: none; }
 .mode-highlight .add.highlight { pointer-events: auto; z-index: 6; cursor: pointer; }
 .add.comment { cursor: pointer; }
+/* a fingertip-sized target round a small pin or a thin signature */
+@media (pointer: coarse) {
+  .add.comment::before, .add.image::before { content: ""; position: absolute; inset: auto; left: 50%; top: 50%; width: max(100% + 16px, 44px); height: max(100% + 16px, 44px); translate: -50% -50%; }
+}
 .add.comment.draft { background: rgb(255 214 64 / .8); outline: 1.5px solid #8c6b00; }
 .grip {
   position: absolute; right: -11px; bottom: -11px; width: 21px; height: 21px; border-radius: 50%; box-shadow: 0 2px 4px #0003; cursor: nwse-resize;
@@ -338,6 +342,7 @@ dialog.sign .typed:focus { border-color: var(--accent); }
 .typed { height: 90px; padding: 0 16px; font-size: 44px; border: 1px dashed var(--line); border-radius: 8px; background: #fff; color: #111; outline: 0; }
 .row.end { justify-content: flex-end; }
 dialog.paywall { width: min(560px, calc(100vw - 24px)); }
+.paywall-close { position: absolute; top: 10px; right: 10px; font-size: 24px; line-height: 1; }
 .paywall .lede, .paywall .fine { color: var(--muted); }
 .paywall .fine { font-size: 12px; }
 .paywall h2:focus { outline: none; }
@@ -542,4 +547,10 @@ button.plan { height: auto; background: none; font: inherit; }
   }
   .panel, .thumbs, dialog.more { transition: translate .2s; }
   .panel.dragging, .thumbs.dragging, dialog.more.dragging { transition: none; }
+}
+
+/* a phone on its side: dialogs fit the short screen, and Sign's pad keeps its 3:1 shape */
+@media (orientation: landscape) and (max-height: 500px) {
+  dialog.sign, dialog.paywall, dialog.more { max-height: calc(100dvh - 16px); overflow: auto; padding: 14px; gap: 10px; }
+  dialog.sign .pad { width: auto; height: 110px; align-self: center; }
 }

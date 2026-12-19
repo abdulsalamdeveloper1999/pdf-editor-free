@@ -16,8 +16,9 @@ import { decryptPdf, encryptPdf } from "./encrypt";
 import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
-import { cleanImageMarks, findText, findWatermark, redact, removeWatermark, scrubStrings, wipedBy } from "./redact";
-import { analyseWatermarks, removeDetection } from "./watermarks";
+import { findText, findWatermark, redact, scrubStrings, wipedBy } from "./redact";
+import { analyseWatermarks } from "./watermarks";
+import { stripMarks } from "./strip-marks";
 import WatermarkPanel from "./WatermarkPanel";
 import { blackenJpeg } from "./jpeg";
 import { savePdf } from "./pdf";
@@ -146,7 +147,11 @@ export default function App() {
     refreshStore();
   }, []);
   const [password, setPassword] = useState("");
-  const [sheet, setSheet] = useState(false);
+  const [sheet, setSheet] = useState(false); // false, true, or "options": opened at Download options
+  const optsRef = useRef(null);
+  useEffect(() => {
+    if (sheet === "options") optsRef.current?.scrollIntoView({ block: "start" });
+  }, [sheet]);
   const [compact, setCompact] = useState(() => matchMedia(PHONE).matches);
   const [showPages, setShowPages] = useState(() => !matchMedia(PHONE).matches);
   const moreRef = useRef(null);
@@ -169,7 +174,7 @@ export default function App() {
   }, []);
   const [resume, setResume] = useState(null); // auto-saved session offered on the start screen
   const downloaded = useRef(null); // the edits as last downloaded (or as opened)
-  const [toast, setToast] = useState(null); // { text, at, entry, now }: a short note with Undo for `entry`
+  const [toast, setToast] = useState(null); // { text, at, entry, now }: a short note with Undo for `entry`, the step that made `now`
   const [skipMark, setSkipMark] = useState(-1); // docId whose watermark banner was dismissed
   // { text, done?, total? } while a watermark removal runs, its progress bar. The
   // success toast waits in `announce` until the pages are rebuilt, so "removed"
@@ -183,13 +188,9 @@ export default function App() {
     const t = setTimeout(() => setToast(null), 8000);
     return () => clearTimeout(t);
   }, [toastAt]);
-  // Its Undo is for the removal only: note the state the removal made, and
-  // drop the toast once anything changes after it (an edit, Undo, a new file).
-  useEffect(
-    () =>
-      setToast((t) => (!t ? t : !t.now ? (hist.now.watermarks.includes(t.entry) ? { ...t, now: hist.now } : t) : t.now === hist.now ? t : null)),
-    [hist.now],
-  );
+  // Its Undo is for the removal only: the toast goes once anything changes
+  // after it (an edit, Undo, a new file).
+  useEffect(() => setToast((t) => (t && t.now !== hist.now ? null : t)), [hist.now]);
 
   // One undo step per call; a call that changes nothing adds none.
   const change = useCallback(
@@ -301,6 +302,8 @@ export default function App() {
       setPlaced({});
       setStale(false);
       setDraft(null);
+      setWorking(null); // a removal still running on the last file stops itself
+      announce.current = null;
       setSelected(null);
       setRedrawn({});
       setResume(null);
@@ -375,8 +378,11 @@ export default function App() {
     return scanned.length;
   }
 
-  // Adds every page of another PDF at the end.
-  async function addPdf(file) {
+  // Adds every page of another PDF at the end, one file after another: each
+  // starts from the pages the last one left.
+  const adding = useRef(Promise.resolve());
+  const addPdf = (file) => (adding.current = adding.current.then(() => addPdfNow(file)));
+  async function addPdfNow(file) {
     if (!file) return;
     const seq = opened.current;
     try {
@@ -396,7 +402,7 @@ export default function App() {
       const proxies = [];
       for (let n = 1; n <= pdf.numPages; n++) proxies.push(await pdf.getPage(n));
       const added = [];
-      for (let n = pages.length + 1; n <= pdf.numPages; n++) added.push(await loadPage(proxies[n - 1], n));
+      for (let n = basePages.current.length + 1; n <= pdf.numPages; n++) added.push(await loadPage(proxies[n - 1], n));
       if (seq !== opened.current) return task.destroy();
       original.current = bytes;
       const old = baseTask.current;
@@ -533,12 +539,7 @@ export default function App() {
     if (!watermarks.length) return { bytes: original.current };
     const c = unmarked.current;
     if (c?.from === original.current && c.marks.length === watermarks.length && c.marks.every((m, i) => m === watermarks[i])) return c;
-    const doc = await PDFDocument.load(original.current);
-    for (const w of watermarks)
-      if (w.spec) await removeDetection(doc, w.spec, { getDocument });
-      else if (w.image) await cleanImageMarks(doc, w.pageIndex, { getDocument });
-      else removeWatermark(doc, w.pageIndex, w.x, w.y);
-    const next = { from: original.current, marks: watermarks, bytes: await savePdf(doc) };
+    const next = { from: original.current, marks: watermarks, bytes: (await stripMarks(original.current, watermarks, getDocument)).bytes };
     unmarked.current = next;
     return next;
   }
@@ -652,10 +653,13 @@ export default function App() {
   // A click on watermark text: it and every run styled like it go, on every
   // page. Tried on the current document first, so a miss says so.
   async function pickWatermark(pageIndex, x, y) {
+    const seq = opened.current;
     try {
-      const cut = [];
-      const n = removeWatermark(await PDFDocument.load(await currentBytes()), pageIndex, x, y, cut);
-      if (!n) return removeImageMarks([pageIndex], true);
+      setWorking({ text: "Looking for the watermark…" });
+      await paint();
+      const [{ n, cut }] = (await stripMarks(await currentBytes(), [{ pageIndex, x, y }])).results;
+      if (seq !== opened.current) return; // another file was opened meanwhile
+      if (!n) return removeImageMark(pageIndex, { x, y });
       setMode(null);
       const entry = { pageIndex, x, y, cut };
       change((d) => ({ ...d, watermarks: [...d.watermarks, entry] }));
@@ -667,28 +671,24 @@ export default function App() {
       setStatus(`Could not remove the watermark — ${err.message}`);
     }
   }
-  // A watermark baked into the pictures of `pageIndexes` (scans): painted out of
+  // A watermark baked into the picture tapped at `at` (a scan): painted out of
   // the pixels. Tried on the current document first, so a miss says so.
-  async function removeImageMarks(pageIndexes, clicked) {
+  async function removeImageMark(pageIndex, at) {
+    const seq = opened.current;
     try {
-      setWorking({ text: "Removing the watermark from the page image…", done: 0, total: pageIndexes.length });
+      setWorking({ text: "Removing the watermark from the page image…" });
       await paint();
-      const doc = await PDFDocument.load(await currentBytes());
-      const hit = [];
-      for (const [k, i] of pageIndexes.entries()) {
-        setWorking((w) => ({ ...w, done: k }));
-        await paint();
-        if (await cleanImageMarks(doc, i, { getDocument })) hit.push(i);
-      }
-      if (!hit.length) {
+      const { n } = (await stripMarks(await currentBytes(), [{ pageIndex, image: true, at }], getDocument)).results[0];
+      if (seq !== opened.current) return; // another file was opened meanwhile
+      if (!n) {
         setWorking(null);
-        return setStatus(clicked ? tapWords("No watermark there — click right on one of its letters") : "No watermark found in the page image");
+        return setStatus(tapWords("No watermark there — click right on one of its letters"));
       }
-      if (clicked) setMode(null);
-      const entries = hit.map((pageIndex) => ({ pageIndex, image: true }));
-      change((d) => ({ ...d, watermarks: [...d.watermarks, ...entries] }));
+      setMode(null);
+      const entry = { pageIndex, image: true, at };
+      change((d) => ({ ...d, watermarks: [...d.watermarks, entry] }));
       setStatus("");
-      announce.current = { text: `Watermark removed from the image of ${hit.length} page${hit.length === 1 ? "" : "s"}`, entry: entries[0] };
+      announce.current = { text: "Watermark removed from the page image", entry };
       setWorking({ text: "Updating the pages…" });
     } catch (err) {
       setWorking(null);
@@ -706,24 +706,19 @@ export default function App() {
       if (!confirm(`${why.filter(Boolean).join("\n\n")}\n\nOnly remove it if you own this document or are allowed to change it. Remove anyway?`)) return;
     }
     try {
-      setWorking({ text: `Removing ${list.length === 1 ? "watermark" : "watermarks"}…`, done: 0, total: list.length });
+      setWorking({ text: `Removing ${list.length === 1 ? "watermark" : "watermarks"}…` });
       await paint();
       // tried on the copy with the other watermarks gone, which then is the next build's start
-      const doc = await PDFDocument.load((await unmarkedCopy()).bytes);
-      const entries = [];
-      for (const [k, it] of list.entries()) {
-        setWorking((w) => ({ ...w, done: k }));
-        await paint();
-        const cut = [];
-        const n = await removeDetection(doc, it.spec, { getDocument, cut }); // a miss says so
-        if (n) entries.push({ id: it.id, spec: it.spec, cut });
-      }
+      const [seq, from] = [opened.current, original.current];
+      const r = await stripMarks((await unmarkedCopy()).bytes, list, getDocument);
+      if (seq !== opened.current) return; // another file was opened meanwhile; pages added meanwhile just miss the cache (`from`)
+      const entries = list.flatMap((it, k) => (r.results[k].n ? [{ id: it.id, spec: it.spec, cut: r.results[k].cut }] : [])); // a miss says so
       if (!entries.length) {
         setWorking(null);
         return setStatus("Nothing to remove — that watermark was already edited away");
       }
       setStatus("");
-      unmarked.current = { from: original.current, marks: [...watermarks, ...entries], bytes: await savePdf(doc) };
+      unmarked.current = { from, marks: [...watermarks, ...entries], bytes: r.bytes };
       change((d) => ({ ...d, watermarks: [...d.watermarks, ...entries] }));
       announce.current = { text: entries.length === 1 ? "Watermark removed" : `${entries.length} watermarks removed`, entry: entries[0] };
       setWorking({ text: "Updating the pages…" });
@@ -772,7 +767,7 @@ export default function App() {
     // Copy from what the page shows now (edits, pastes and redactions included).
     const bytes = await currentBytes();
     setClip({ bytes, pageIndex, box });
-    setStatus(tapWords("Region copied — press Paste, then click where it goes"));
+    setStatus(tapWords("Region copied — click Paste, then click where it goes"));
   }
 
   // Drop the clip centred on a viewport point, or move an existing paste there.
@@ -854,10 +849,12 @@ export default function App() {
       );
       setStale(false);
       // a watermark removal waits for the pages to show it before saying so
-      if (announce.current) {
-        setToast({ ...announce.current, at: Date.now() });
-        announce.current = null;
-      }
+      // with Undo only while the removal is still the last step taken
+      const a = announce.current;
+      announce.current = null;
+      const last = hist.now.watermarks.includes(a?.entry) && !hist.past.at(-1)?.watermarks.includes(a.entry);
+      if (last) setToast({ ...a, at: Date.now(), now: hist.now });
+      else if (a && hist.now.watermarks.includes(a.entry)) setStatus(a.text);
       setWorking(null);
     }, 150);
     return () => {
@@ -930,8 +927,10 @@ export default function App() {
     if (compact) setSheet(false);
     try {
       setStatus("Finding matches to redact…");
+      const seq = opened.current;
       const bytes = await currentBytes();
       const { boxes, matches: placed, unplaced } = findText(await PDFDocument.load(bytes), find, matchCase);
+      if (seq !== opened.current) return; // another file was opened meanwhile
       // what the text layer shows: more than we placed means some would stay
       const seen = matches.filter((m) => !m.it.ocr).reduce((a, m) => a + m.n, 0);
       const missed = Math.max(0, seen - placed);
@@ -981,18 +980,16 @@ export default function App() {
       downloaded.current = hist.now;
       const badAdds = adds.filter((x) => bad.includes(x.id)).length;
       const badEdits = bad.length - badAdds;
-      setStatus(
-        (badEdits
-          ? `Saved — ${list.length - badEdits} of ${list.length} edits written; ${badEdits} marked red`
-          : `Saved — ${list.length} edit${list.length === 1 ? "" : "s"} written`) +
-          (pastes.length ? `, ${pastes.length} pasted` : "") +
-          (adds.length ? `, ${adds.length} added` : "") +
-          (badAdds ? ` (${badAdds} added text${badAdds === 1 ? "" : "s"} in red can't be written in the bundled font)` : "") +
-          (redactions.length ? `, ${redactions.length} redacted` : "") +
-          (watermarks.length ? ", watermark removed" : "") +
-          (password ? ", password protected" : "") +
-          (pro ? proNote() : ""),
-      );
+      // only what was done: a file with just its pages moved isn't "0 edits written"
+      const parts = [
+        badEdits ? `${list.length - badEdits} of ${list.length} edits written; ${badEdits} marked red` : list.length && `${list.length} edit${list.length === 1 ? "" : "s"} written`,
+        pastes.length && `${pastes.length} pasted`,
+        adds.length && `${adds.length} added` + (badAdds ? ` (${badAdds} added text${badAdds === 1 ? "" : "s"} in red can't be written in the bundled font)` : ""),
+        redactions.length && `${redactions.length} redacted`,
+        watermarks.length && "watermark removed",
+        password && "password protected",
+      ].filter(Boolean);
+      setStatus(`Saved${parts.length ? ` — ${parts.join(", ")}` : ""}${pro ? proNote() : ""}`);
     } catch (err) {
       // closing the iOS share sheet is not an error
       if (/cancel/i.test(err.message)) return setStatus("Not saved — sharing was cancelled");
@@ -1247,7 +1244,7 @@ export default function App() {
     { id: "addtext", label: "Add text", icon: "addtext", hint: "Click the page to start typing." },
     { id: "image", label: "Image", icon: "image", hint: "Click the page to place your image.", pick: () => imageRef.current.click() },
     { id: "sign", label: "Sign", icon: "sign", hint: "Click the page to place your signature.", pick: () => setSigning(true) },
-    { id: "highlight", label: "Highlight", icon: "highlight", hint: "Drag across text to highlight it." },
+    { id: "highlight", label: "Highlight", icon: "highlight", hint: "Drag across text to highlight it. Click a highlight to delete it." },
     { id: "comment", label: "Comment", icon: "comment", hint: "Click where the note goes, then type it." },
     { id: "copy", label: "Copy area", icon: "copy", hint: "Drag a box around the part of the page to copy." },
     { id: "paste", label: "Paste", icon: "paste", off: !clip, hint: "Click the page to paste the copied area." },
@@ -1280,7 +1277,7 @@ export default function App() {
     </button>
   );
   const searchButton = (
-    <button className="ghost sheet-toggle" onClick={() => setSheet(!sheet)} aria-label="Find, replace and download options" aria-expanded={sheet}>
+    <button className="ghost sheet-toggle" onClick={() => setSheet(!sheet)} aria-label="Find, replace and download options" aria-expanded={!!sheet}>
       <Icon name="search" /> Find & replace
     </button>
   );
@@ -1448,7 +1445,7 @@ export default function App() {
           ) : (
             <div className="tool-list" role="group" aria-label="Tools">
               {(compact ? TOOLS.filter((t) => PRIMARY_TOOLS.includes(t.id)) : TOOLS).map(toolButton)}
-              {compact && <button aria-expanded={sheet} onClick={() => setSheet(true)}><Icon name="search" />Find</button>}
+              {compact && <button aria-expanded={!!sheet} onClick={() => setSheet(true)}><Icon name="search" />Find</button>}
               {compact && <button onClick={() => moreRef.current.showModal()}><Icon name="more" />More</button>}
             </div>
           )}
@@ -1460,13 +1457,14 @@ export default function App() {
           <h3 {...dragToClose(() => moreRef.current.close())}>More tools<button className="ghost icon-only" aria-label="Close" onClick={() => moreRef.current.close()}><Icon name="close" /></button></h3>
           <div className="more-grid">
             {TOOLS.filter((t) => !PRIMARY_TOOLS.includes(t.id)).map(toolButton)}
-            <button onClick={() => { moreRef.current.close(); setSheet(true); }}><Icon name="lock" />Download options</button>
+            <button onClick={() => { moreRef.current.close(); setSheet("options"); }}><Icon name="lock" />Download options</button>
             <button disabled={!changes} onClick={() => { moreRef.current.close(); if (confirm("Revert all changes? This puts the file back the way it opened.")) revert(); }}><Icon name="undo" />Revert all</button>
           </div>
         </dialog>
       )}
-      {hasPages && !mode && !image && !marksOpen && bannerMarks.length > 0 && skipMark !== docId && (
-        <div className="notice" inert={modalPanel}>
+      {hasPages && !marksOpen && bannerMarks.length > 0 && skipMark !== docId && (
+        // hidden, not removed, while a tool is on: the pages mustn't jump under the finger
+        <div className="notice" inert={modalPanel || !!mode || !!image} style={mode || image ? { visibility: "hidden" } : undefined}>
           <Icon name="watermark" />
           <span>
             {bannerMarks.length} watermark{bannerMarks.length === 1 ? "" : "s"} found
@@ -1603,6 +1601,7 @@ export default function App() {
             scan={scan}
             working={!!working}
             removed={removedMarks}
+            tapped={watermarks.filter((w) => !w.id).length}
             focus={focusMark}
             onFocus={showMark}
             onRemove={(list) => {
@@ -1636,7 +1635,7 @@ export default function App() {
             <section>
               <h3 {...(compact && dragToClose(() => setSheet(false)))}>
                 Find and replace
-                <button className="ghost icon-only sheet-close" autoFocus={compact} onClick={() => setSheet(false)} aria-label="Close">
+                <button className="ghost icon-only sheet-close" autoFocus={compact && sheet === "options"} onClick={() => setSheet(false)} aria-label="Close">
                   <Icon name="close" />
                 </button>
               </h3>
@@ -1644,6 +1643,7 @@ export default function App() {
                 <Icon name="search" />
                 <input
                   ref={findRef}
+                  autoFocus={compact && sheet === true}
                   placeholder="Find"
                   value={find}
                   onChange={(e) => setFind(e.target.value)}
@@ -1687,7 +1687,7 @@ export default function App() {
               )}
             </section>
 
-            <section>
+            <section ref={optsRef}>
               <h3>Download options</h3>
               <div className="field">
                 <Icon name="lock" />

@@ -122,3 +122,17 @@ test('on a JPEG page the edge of a tinted band stays, and no JPEG fringe is left
   for (let i = 0; i < got.length; i += 4) if (L(truth, i) > 225 && Math.abs(L(got, i) - L(truth, i)) > 6) specks++;
   assert.ok(specks < 0.0008 * w * h, `${specks} paper pixels off by more than 6 levels`);
 });
+
+test('cleanImageMarks with a tap cleans only the picture under it', async () => {
+  const doc = await PDFDocument.create();
+  const pg = doc.addPage([W / 2, H / 2]);
+  const src = page(true);
+  const rgb = new Uint8Array(W * H * 3);
+  for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) [rgb[i], rgb[i + 1], rgb[i + 2]] = [src[j], src[j + 1], src[j + 2]];
+  const ctx = doc.context;
+  pg.node.setXObject(PDFName.of('Im0'), ctx.register(ctx.flateStream(rgb, { Type: 'XObject', Subtype: 'Image', Width: W, Height: H, ColorSpace: 'DeviceRGB', BitsPerComponent: 8 })));
+  pg.node.set(PDFName.of('Contents'), ctx.register(ctx.stream(`q ${W / 2} 0 0 ${H / 4} 0 ${H / 4} cm /Im0 Do Q`))); // the top half of the page
+  const loaded = await PDFDocument.load(await doc.save());
+  assert.equal(await cleanImageMarks(loaded, 0, { getDocument: nodeDocument, at: { x: 100, y: 40 } }), 0, 'a tap below the picture');
+  assert.equal(await cleanImageMarks(loaded, 0, { getDocument: nodeDocument, at: { x: 100, y: 300 } }), 1, 'a tap on it');
+});

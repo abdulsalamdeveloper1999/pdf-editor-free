@@ -20,6 +20,7 @@ import {
   removePicture,
   removeTagged,
   removeTextStyle,
+  removeWatermark,
   seeThrough,
   renderImage,
   slanted,
@@ -404,4 +405,21 @@ export async function removeDetection(doc, spec, { getDocument, cut = null } = {
     default:
       throw new Error(`unknown watermark kind ${spec.kind}`);
   }
+}
+
+// A watermark is one the scan found ({ spec }), a tap on text or a picture
+// ({ pageIndex, x, y }), or a tap on a page image ({ pageIndex, image, at }).
+// Removes `marks` from `doc` in place; results[i] = { n, cut } for marks[i].
+export async function applyMarks(doc, marks, getDocument) {
+  const results = [];
+  for (const m of marks) {
+    const cut = [];
+    const n = m.spec
+      ? await removeDetection(doc, m.spec, { getDocument, cut })
+      : m.image
+        ? await cleanImageMarks(doc, m.pageIndex, { getDocument, at: m.at })
+        : removeWatermark(doc, m.pageIndex, m.x, m.y, cut);
+    results.push({ n, cut });
+  }
+  return results;
 }

@@ -366,3 +366,20 @@ test('sensor noise on off-white paper is not a watermark', async () => {
     assert.equal(hasImageMark(px, W, H), false, `${W}x${H} sigma ${sigma} paper ${paper}`);
   }
 });
+
+test('applyMarks removes each mark and reports what it took', async () => {
+  const { applyMarks } = await import('./watermarks.js');
+  const { PDFDocument, StandardFonts, degrees, rgb } = await import('pdf-lib');
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  for (let i = 0; i < 2; i++) {
+    const p = doc.addPage([400, 400]);
+    p.drawText('Body text stays', { x: 40, y: 340, size: 12, font });
+    p.drawText('DRAFT', { x: 100, y: 120, size: 60, font, rotate: degrees(45), color: rgb(0.8, 0.8, 0.8) });
+  }
+  const loaded = await PDFDocument.load(await doc.save());
+  const [miss, hit] = await applyMarks(loaded, [{ pageIndex: 0, x: 5, y: 5 }, { pageIndex: 0, x: 120, y: 150 }]);
+  assert.equal(miss.n, 0);
+  assert.equal(hit.n, 2, 'the slanted word on both pages');
+  assert.ok(hit.cut[0]?.length && hit.cut[1]?.length, 'cut boxes per page');
+});
