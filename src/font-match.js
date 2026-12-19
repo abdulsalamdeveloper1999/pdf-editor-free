@@ -38,8 +38,13 @@ const ctx2d = (w, h) => {
   c.height = h;
   return c.getContext("2d", { willReadFrequently: true });
 };
+// A canvas is freed as soon as its pixels are read: matching draws every line
+// in every font, hundreds of canvases a page, and the browser keeps each
+// one's memory until it gets round to collecting it (60 MB a page on a scan).
+const free = (canvas) => void (canvas.width = canvas.height = 0);
 const ink = (ctx) => {
   const { data, width, height } = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
+  free(ctx.canvas);
   const out = new Uint8Array(width * height);
   for (let i = 0; i < out.length; i++)
     out[i] = data[i * 4 + 3] > 128 && data[i * 4] + data[i * 4 + 1] + data[i * 4 + 2] < 384 ? 1 : 0;
@@ -163,7 +168,11 @@ export async function matchFonts(canvas, lines) {
     // one vote per line: a family past half can't be overtaken
     if (Math.max(...[...tally.values()].map((t) => t.votes)) * 2 > sample.length) break;
     await pause();
-    const best = families.map((fam) => top(fits(i, fam))); // shape, either weight
+    const best = []; // per family: its best shape, either weight
+    for (const fam of families) {
+      best.push(top(fits(i, fam)));
+      if (best.length % 4 === 0) await pause();
+    }
     best.forEach((r) => (tally.get(r.font.family).total += r.sharp));
     tally.get(top(best).font.family).votes += 1;
   }
