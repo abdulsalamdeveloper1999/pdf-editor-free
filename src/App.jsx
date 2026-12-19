@@ -450,8 +450,14 @@ export default function App() {
     let live = true;
     setScan({ state: "running", items: [], signed: false, done: 0, total: 0 });
     setFocusMark(null);
+    if (shown.current.doc !== docId) {
+      shown.current = { doc: docId };
+      shown.current.done = new Promise((ok) => (shown.current.ok = ok));
+    }
     (async () => {
       try {
+        await shown.current.done;
+        if (!live) return;
         const doc = await PDFDocument.load(original.current);
         const r = await analyseWatermarks(doc, { getDocument, onProgress: (done, total) => live && setScan((v) => ({ ...v, done, total })) });
         if (live) setScan({ state: "done", ...r });
@@ -461,6 +467,9 @@ export default function App() {
     })();
     return () => void (live = false);
   }, [docId, pages.length]);
+  // The scan is slow and would hold up drawing the first page: it waits for it.
+  const shown = useRef({ doc: -1 });
+  const onDrawn = useCallback(() => shown.current.ok?.(), []);
   // on phones the sheet covers the pages, so Before shows them with it closed
   useEffect(() => {
     if (!marksOpen && !compact) setBefore(false);
@@ -515,20 +524,52 @@ export default function App() {
   });
   const proNote = () => (freeLeft() < FREE_DOWNLOADS && !hasPro() && !launchFree() ? ` (${freeLeft()} free Pro download${freeLeft() === 1 ? "" : "s"} left)` : "");
 
+  // Removing watermarks is slow, so it is done once per list of them, on the
+  // original: every build starts from that copy, and pages nothing else
+  // changed show it as is. Edits find their text by content and place, so
+  // they apply on top the same, and a watermark can't take an edit with it.
+  const unmarked = useRef(null); // { from, marks, bytes, task, pages }
+  async function unmarkedCopy() {
+    if (!watermarks.length) return { bytes: original.current };
+    const c = unmarked.current;
+    if (c?.from === original.current && c.marks.length === watermarks.length && c.marks.every((m, i) => m === watermarks[i])) return c;
+    const doc = await PDFDocument.load(original.current);
+    for (const w of watermarks)
+      if (w.spec) await removeDetection(doc, w.spec, { getDocument });
+      else if (w.image) await cleanImageMarks(doc, w.pageIndex, { getDocument });
+      else removeWatermark(doc, w.pageIndex, w.x, w.y);
+    const next = { from: original.current, marks: watermarks, bytes: await savePdf(doc) };
+    unmarked.current = next;
+    return next;
+  }
+  // its pages, for showing: loaded once
+  async function unmarkedPages() {
+    const c = await unmarkedCopy();
+    if (!c.pages) {
+      const task = getDocument({ data: c.bytes.slice() });
+      const pdf = await task.promise;
+      const list = [];
+      for (let n = 1; n <= pdf.numPages; n++) list.push(await pdf.getPage(n));
+      if (c.pages) return task.destroy().then(() => c.pages); // another call loaded them meanwhile
+      const old = unmarkedTask.current;
+      unmarkedTask.current = task;
+      setTimeout(() => old?.destroy().catch(() => {}), 1000);
+      c.pages = list;
+    }
+    return c.pages;
+  }
+  const unmarkedTask = useRef(null);
+
   // The one place an edited document is built. Preview and export MUST go
   // through this: a preview that used different inputs from the export is
   // exactly the bug this replaced.
   const buildEdited = async () => {
-    const r = await writeEdits(original.current, editList(), fontBytes);
+    const r = await writeEdits((await unmarkedCopy()).bytes, editList(), fontBytes);
     const added = await applyAdditions(await applyPastes(r.bytes, pastes), adds, fields, fontBytes);
     let bytes = added.bytes;
     let cut = [];
-    if (redactions.length || redactTerms.length || watermarks.length) {
+    if (redactions.length || redactTerms.length) {
       const doc = await PDFDocument.load(bytes);
-      for (const w of watermarks)
-        if (w.spec) await removeDetection(doc, w.spec, { getDocument });
-        else if (w.image) await cleanImageMarks(doc, w.pageIndex, { getDocument });
-        else removeWatermark(doc, w.pageIndex, w.x, w.y);
       cut = (await redact(doc, redactions, { jpeg: blackenJpeg, getDocument })).failed;
       // a searched-for term also goes from bookmarks, metadata and the like
       for (const t of redactTerms) scrubStrings(doc, t.find, t.matchCase);
@@ -667,14 +708,14 @@ export default function App() {
     try {
       setWorking({ text: `Removing ${list.length === 1 ? "watermark" : "watermarks"}…`, done: 0, total: list.length });
       await paint();
-      const doc = await PDFDocument.load(await currentBytes());
+      // tried on the copy with the other watermarks gone, which then is the next build's start
+      const doc = await PDFDocument.load((await unmarkedCopy()).bytes);
       const entries = [];
       for (const [k, it] of list.entries()) {
         setWorking((w) => ({ ...w, done: k }));
         await paint();
         const cut = [];
-        // pixels are cleaned when the file is built; the rest is tried now, so a miss says so
-        const n = it.spec.kind === "raster" ? 1 : await removeDetection(doc, it.spec, { getDocument, cut });
+        const n = await removeDetection(doc, it.spec, { getDocument, cut }); // a miss says so
         if (n) entries.push({ id: it.id, spec: it.spec, cut });
       }
       if (!entries.length) {
@@ -682,9 +723,10 @@ export default function App() {
         return setStatus("Nothing to remove — that watermark was already edited away");
       }
       setStatus("");
+      unmarked.current = { from: original.current, marks: [...watermarks, ...entries], bytes: await savePdf(doc) };
       change((d) => ({ ...d, watermarks: [...d.watermarks, ...entries] }));
       announce.current = { text: entries.length === 1 ? "Watermark removed" : `${entries.length} watermarks removed`, entry: entries[0] };
-      setWorking({ text: "Updating the pages…" }); // the rebuild below paints the pixels out: the slow part
+      setWorking({ text: "Updating the pages…" });
     } catch (err) {
       setWorking(null);
       setStatus(`Could not remove the watermark — ${err.message}`);
@@ -763,12 +805,13 @@ export default function App() {
         ...pastes.map((q) => q.pageIndex),
         ...redactions.map((b) => b.pageIndex),
         ...adds.map((a) => a.pageIndex),
-        ...(watermarks.length ? pages.map((_, i) => i) : []), // a watermark goes from every page
       ]);
       const fresh = [];
-      if (!dirty.size) built.current = null; // nothing edited: no old build to reuse
-      if (dirty.size) {
+      let base = basePages.current; // what a page nothing else changed shows
+      if (!dirty.size && !watermarks.length) built.current = null; // nothing edited: no old build to reuse
+      if (dirty.size || watermarks.length) {
         try {
+          if (watermarks.length) base = await unmarkedPages();
           const { bytes, failed: bad, placed: moved, redrawn: drawn } = await buildEdited();
           if (dead) return; // a newer change started its own build
           built.current = { bytes, failed: bad, placed: moved, redrawn: drawn };
@@ -782,12 +825,14 @@ export default function App() {
             });
           }
           // pdf.js 6 frees a document through its loading task, not the proxy
-          const task = getDocument({ data: bytes.slice() });
-          const pdf = await task.promise;
-          for (const i of dirty) fresh[i] = await pdf.getPage(i + 1);
-          const old = preview.current;
-          preview.current = task;
-          setTimeout(() => old?.destroy().catch(() => {}), 1000);
+          if (dirty.size) {
+            const task = getDocument({ data: bytes.slice() });
+            const pdf = await task.promise;
+            for (const i of dirty) fresh[i] = await pdf.getPage(i + 1);
+            const old = preview.current;
+            preview.current = task;
+            setTimeout(() => old?.destroy().catch(() => {}), 1000);
+          }
         } catch (err) {
           // never leave an older build for Download to pick up
           built.current = null;
@@ -803,7 +848,7 @@ export default function App() {
       if (dead) return;
       setPages((prev) =>
         prev.map((p, i) => {
-          const want = (dirty.has(i) && fresh[i]) || basePages.current[i];
+          const want = (dirty.has(i) && fresh[i]) || base[i];
           return p.page === want ? p : { ...p, page: want };
         }),
       );
@@ -1498,6 +1543,7 @@ export default function App() {
               adds={adds.filter(own)}
               draft={draft && own(draft) ? draft : null}
               onDraft={onDraft}
+              onDrawn={onDrawn}
               selected={selected}
               onSelect={setSelected}
               onMoveAdd={moveAdd}
