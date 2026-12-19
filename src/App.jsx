@@ -27,6 +27,9 @@ import { inFolder, redactInPdf, replaceInPdf } from "./batch";
 
 const SCALE = 1.5; // 100% zoom, in CSS px per PDF unit
 const LAUNCH_HIDDEN = "launch-banner-hidden";
+// on a touch screen the words say tap, not click
+const COARSE = matchMedia("(pointer: coarse)").matches;
+const tapWords = (s) => (COARSE ? s.replace(/\bClick\b/g, "Tap").replace(/\bclick\b/g, "tap") : s);
 const PRIMARY_TOOLS = [null, "addtext", "sign", "highlight"];
 const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const ADD_SIZE = 14; // new text, in pt
@@ -238,6 +241,13 @@ export default function App() {
     if (resume && !pages.length && !confirm(`Opening another PDF will replace your saved session for "${resume.name}". Continue?`)) return;
     load(new Uint8Array(await file.arrayBuffer()), plainName(file.name), null, tool);
   };
+  // On a phone the status shows in the message area and fades, like an iOS
+  // banner; one about work still going on ("…") stays until it is replaced.
+  useEffect(() => {
+    if (!compact || !status || status.endsWith("…")) return;
+    const t = setTimeout(() => setStatus(""), 5000);
+    return () => clearTimeout(t);
+  }, [status, compact]);
   // Typed text is kept when it loses focus, but iOS doesn't take focus off it
   // when a button is tapped: a tap anywhere else ends the typing first.
   useEffect(() => {
@@ -631,7 +641,7 @@ export default function App() {
       }
       if (!hit.length) {
         setWorking(null);
-        return setStatus(clicked ? `No watermark there — ${matchMedia("(pointer: coarse)").matches ? "tap" : "click"} right on one of its letters` : "No watermark found in the page image");
+        return setStatus(clicked ? tapWords("No watermark there — click right on one of its letters") : "No watermark found in the page image");
       }
       if (clicked) setMode(null);
       const entries = hit.map((pageIndex) => ({ pageIndex, image: true }));
@@ -720,7 +730,7 @@ export default function App() {
     // Copy from what the page shows now (edits, pastes and redactions included).
     const bytes = await currentBytes();
     setClip({ bytes, pageIndex, box });
-    setStatus("Region copied — press Paste, then click where it goes");
+    setStatus(tapWords("Region copied — press Paste, then click where it goes"));
   }
 
   // Drop the clip centred on a viewport point, or move an existing paste there.
@@ -1199,9 +1209,10 @@ export default function App() {
     { id: "watermark", label: "Watermark", icon: "watermark", hint: "Click a watermark to remove it from all pages, or review the ones found." },
     { id: "redact", label: "Redact", icon: "redact", hint: "Drag over content to remove it permanently on export." },
   ];
-  // on a touch screen the hints say tap, not click
-  if (matchMedia("(pointer: coarse)").matches)
-    for (const t of TOOLS) t.hint = t.hint.replace(/\bClick\b/g, "Tap").replace(/\bclick\b/g, "tap");
+  for (const t of TOOLS) {
+    t.hint = tapWords(t.hint);
+    if (COARSE && /^Drag/.test(t.hint)) t.hint += " Two fingers scroll."; // one finger draws the box, as in iOS Markup
+  }
   const tool = TOOLS.find((t) => t.id === mode) ?? TOOLS[0];
   const toolButton = (t) => (
     <button key={t.label} className={mode === t.id ? "on" : ""} aria-pressed={mode === t.id}
@@ -1225,11 +1236,11 @@ export default function App() {
   );
   const searchButton = (
     <button className="ghost sheet-toggle" onClick={() => setSheet(!sheet)} aria-label="Find, replace and download options" aria-expanded={sheet}>
-      <Icon name="search" /> {compact ? "Find" : "Find & replace"}
+      <Icon name="search" /> Find & replace
     </button>
   );
   const zoomControls = image ? (
-    <span className="move-hint">{compact ? "Drag to move · Pinch to resize" : "Drag the corner to resize"}</span>
+    <span className="move-hint">Drag the corner to resize</span>
   ) : (
     <div className="zoom" role="group" aria-label="Page zoom">
       <button onClick={() => zoomBy(-1)} disabled={zoom <= minZoom() + 0.001} aria-label="Zoom out"><Icon name="minus" /></button>
@@ -1239,6 +1250,10 @@ export default function App() {
       <button onClick={() => zoomBy(1)} disabled={zoom >= ZOOMS.at(-1)} aria-label="Zoom in"><Icon name="plus" /></button>
     </div>
   );
+
+  const note = working ? "working" : before && !marksOpen ? "before" : toast ? "toast" : compact && status ? "status" : null;
+  // a phone zooms by pinching: once away from the fitted size, one tap fits it again
+  const zoomed = compact && hasPages && !modalPanel && fitted.current && Math.abs(zoom - fitted.current.z) > 0.01;
 
   return (
     <div
@@ -1330,6 +1345,7 @@ export default function App() {
         {!hasPages && <span className="privacy"><Icon name="shield" /> Files stay on this device</span>}
         {hasPages && (
           <div className="actions">
+            {compact && pagesButton}
             <button className="ghost icon-only" onClick={undo} disabled={!hist.past.length} title={`Undo (${key("Z")})`} aria-label="Undo">
               <Icon name="undo" />
             </button>
@@ -1366,15 +1382,13 @@ export default function App() {
         </div>
       )}
 
-      {hasPages && compact && <div className="view-controls" inert={modalPanel}>{pagesButton}{zoomControls}{searchButton}</div>}
       {hasPages && (
         <div className="tools" inert={modalPanel}>
           {!compact && pagesButton}
           {image ? (
             <div className="image-tools" role="group" aria-label={`Adjust ${imageLabel}`}>
               <div className="selection-name"><Icon name={image.signature ? "sign" : "image"} />
-                <b>{image.signature ? "Signature" : "Image"}</b>
-                {!compact && <span>Drag to move</span>}
+                {compact ? <span>Pinch or drag the dot to resize</span> : <><b>{image.signature ? "Signature" : "Image"}</b><span>Drag to move</span></>}
               </div>
               <button aria-label={`Shrink ${imageLabel}`} onClick={() => resizeAdd(image.id, 1 / 1.15, true)}><Icon name="minus" /></button>
               <button aria-label={`Enlarge ${imageLabel}`} onClick={() => resizeAdd(image.id, 1.15, true)}><Icon name="plus" /></button>
@@ -1389,6 +1403,7 @@ export default function App() {
           ) : (
             <div className="tool-list" role="group" aria-label="Tools">
               {(compact ? TOOLS.filter((t) => PRIMARY_TOOLS.includes(t.id)) : TOOLS).map(toolButton)}
+              {compact && <button aria-expanded={sheet} onClick={() => setSheet(true)}><Icon name="search" />Find</button>}
               {compact && <button onClick={() => moreRef.current.showModal()}><Icon name="more" />More</button>}
             </div>
           )}
@@ -1397,7 +1412,7 @@ export default function App() {
       )}
       {hasPages && compact && (
         <dialog ref={moreRef} className="more" aria-label="More tools">
-          <h3>More tools<button className="ghost icon-only" aria-label="Close" onClick={() => moreRef.current.close()}><Icon name="close" /></button></h3>
+          <h3 {...dragToClose(() => moreRef.current.close())}>More tools<button className="ghost icon-only" aria-label="Close" onClick={() => moreRef.current.close()}><Icon name="close" /></button></h3>
           <div className="more-grid">
             {TOOLS.filter((t) => !PRIMARY_TOOLS.includes(t.id)).map(toolButton)}
             <button onClick={() => { moreRef.current.close(); setSheet(true); }}><Icon name="lock" />Download options</button>
@@ -1426,7 +1441,7 @@ export default function App() {
         )}
         {hasPages && showPages && (
           <nav className="thumbs" aria-label="Pages">
-            <h3>Pages <span>{order.length}</span>
+            <h3 {...(compact && dragToClose(() => setShowPages(false)))}>Pages <span>{order.length}</span>
               <button className="ghost icon-only" autoFocus={compact} aria-label="Close pages" onClick={() => setShowPages(false)}><Icon name="close" /></button>
             </h3>
             {order.map((o, k) => (
@@ -1565,6 +1580,7 @@ export default function App() {
               if (compact) setMarksOpen(false);
             }}
             onClose={() => setMarksOpen(false)}
+            grab={compact && dragToClose(() => setMarksOpen(false))}
             Icon={Icon}
             compact={compact}
           />
@@ -1572,7 +1588,7 @@ export default function App() {
         {hasPages && sheet && (
           <aside className="panel" aria-label="Find, replace and download options">
             <section>
-              <h3>
+              <h3 {...(compact && dragToClose(() => setSheet(false)))}>
                 Find and replace
                 <button className="ghost icon-only sheet-close" autoFocus={compact} onClick={() => setSheet(false)} aria-label="Close">
                   <Icon name="close" />
@@ -1691,7 +1707,7 @@ export default function App() {
         )}
       </div>
 
-      {pages.length > 0 && (
+      {pages.length > 0 && !compact && (
         <footer className="status">
           <span className={`msg${mode === "redact" ? " danger" : ""}`} role="status">
             {status || (!compact && (image ? "Use the size buttons for small adjustments. Select Done to finish." : tool.hint))}
@@ -1702,39 +1718,79 @@ export default function App() {
           </span>
         </footer>
       )}
-      {working && (
-        <div className="toast busy" role="status" aria-live="polite">
-          <progress max={working.total || undefined} value={working.total ? working.done + 0.5 : undefined} aria-label={working.text} />
-          {working.text}
-          {working.total > 1 && (
-            <span>
-              {Math.min(working.done + 1, working.total)} of {working.total}
-            </span>
+      {/* one place for messages: progress, then Before, then the Undo toast, then a phone's status line */}
+      {(note || zoomed) && (
+        <div className="float">
+          {zoomed && (
+            <button className="reset-zoom" onClick={() => fitCurrent.current(false)}>
+              <Icon name="fit" /> Reset zoom
+            </button>
           )}
-        </div>
-      )}
-      {before && !marksOpen && !working && (
-        <div className="toast" role="status">
-          Showing the original
-          <button onClick={() => setBefore(false)}>Show edited</button>
-        </div>
-      )}
-      {toast && !(before && !marksOpen) && (
-        <div className="toast" role="status" key={toast.at}>
-          {toast.text}
-          <button
-            onClick={() => {
-              undo();
-              setToast(null);
-            }}
-          >
-            Undo
-          </button>
+          {note === "working" && (
+            <div className="toast busy" role="status" aria-live="polite">
+              <progress max={working.total || undefined} value={working.total ? working.done + 0.5 : undefined} aria-label={working.text} />
+              {working.text}
+              {working.total > 1 && (
+                <span>
+                  {Math.min(working.done + 1, working.total)} of {working.total}
+                </span>
+              )}
+            </div>
+          )}
+          {note === "before" && (
+            <div className="toast" role="status">
+              Showing the original
+              <button onClick={() => setBefore(false)}>Show edited</button>
+            </div>
+          )}
+          {note === "toast" && (
+            <div className="toast" role="status" key={toast.at}>
+              {toast.text}
+              <button
+                onClick={() => {
+                  undo();
+                  setToast(null);
+                }}
+              >
+                Undo
+              </button>
+            </div>
+          )}
+          {note === "status" && (
+            <div className={`toast${mode === "redact" ? " danger" : ""}`} role="status">
+              {status}
+            </div>
+          )}
         </div>
       )}
       {dragging && pages.length > 0 && <div className="dropping">Drop to open this PDF</div>}
     </div>
   );
+}
+
+// A phone sheet follows a finger dragging its header down, and closes when
+// let go far enough down (spread the result on the header).
+function dragToClose(close) {
+  let y0 = 0;
+  let dy = 0;
+  const sheet = (e) => e.currentTarget.closest(".panel, .thumbs, dialog");
+  return {
+    onTouchStart: (e) => {
+      y0 = e.touches[0].clientY;
+      dy = 0;
+      sheet(e).classList.add("dragging");
+    },
+    onTouchMove: (e) => {
+      dy = Math.max(0, e.touches[0].clientY - y0);
+      sheet(e).style.translate = `0 ${dy}px`;
+    },
+    onTouchEnd: (e) => {
+      const el = sheet(e);
+      el.classList.remove("dragging");
+      el.style.translate = "";
+      if (dy > 80) close();
+    },
+  };
 }
 
 // 16px line icons.
