@@ -1,5 +1,5 @@
 import workspaceArt from "./workspace.svg";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getDocument } from "./pdfjs";
 import { PDFDocument } from "pdf-lib";
 import PdfPage, { Thumb, viewport } from "./PdfPage";
@@ -489,12 +489,14 @@ export default function App() {
   const inMark = (it) =>
     !!mark && !it.ocr && Math.abs(it.transform[1]) > 0.05 * Math.abs(it.transform[0]) && mark.text.includes(it.str.trim());
 
+  // the hits and the 40 pages that mark them follow the typing a moment later, so keys don't wait on them
+  const shownFind = useDeferredValue(find);
   const matches = useMemo(() => {
-    if (!find) return [];
+    if (!shownFind) return [];
     return allItems
-      .map((it) => ({ it, n: countMatches(textOf(it), find, matchCase) }))
+      .map((it) => ({ it, n: countMatches(textOf(it), shownFind, matchCase) }))
       .filter((m) => m.n > 0);
-  }, [allItems, textOf, find, matchCase]);
+  }, [allItems, textOf, shownFind, matchCase]);
 
   const total = matches.reduce((a, m) => a + m.n, 0);
   const approx = allItems.filter((it) => it.ocr?.approx || redrawn[it.id]);
@@ -1527,7 +1529,7 @@ export default function App() {
               placed={placed}
               stale={stale}
               onEdit={onEdit}
-              find={find}
+              find={shownFind}
               matchCase={matchCase}
               mode={mode}
               pastes={pastes.filter(own)}

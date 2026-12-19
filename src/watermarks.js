@@ -82,6 +82,7 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
   const pictures = new Map(); // image key -> { pages, boxes, ca, see, share, centred, w, h }
   const shapes = new Map(); // shape run hash -> { bytes, pages, boxes, ... }
   const tagged = { pages: new Set(), regions: {} };
+  let marked = false; // content a PDF tool tagged as a watermark, seen by the walk below
   const addRegion = (regions, i, b) => (regions[i] ??= []).push(b);
 
   for (const [i, page] of pages.entries()) {
@@ -101,6 +102,7 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
       drop: () => false,
       every: true,
       dropMarked: true, // flags content a PDF tool tagged as a watermark; nothing is written
+      onMarked: () => (marked = true),
       onGlyph(c, b, style, wm) {
         if (wm) {
           tagged.pages.add(i);
@@ -173,8 +175,11 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
   const body = median(bodySizes) || 11;
 
   // tagged by the tool that made the file: certain
-  const taggedCount = removeTagged(doc, fontCache, true);
-  if (taggedCount) {
+  const watermarkAnnot = (p) => {
+    const a = p.node.lookup(PDFName.of("Annots"));
+    return a instanceof PDFArray && a.asArray().some((r) => doc.context.lookup(r)?.get?.(PDFName.of("Subtype"))?.toString() === "/Watermark");
+  };
+  if (marked || pages.some(watermarkAnnot)) {
     for (const [i, p] of pages.entries()) {
       const annots = p.node.lookup(PDFName.of("Annots"));
       if (annots instanceof PDFArray)
@@ -275,7 +280,7 @@ export async function analyseWatermarks(doc, { getDocument, onProgress } = {}) {
     });
   }
 
-  if (getDocument) items.push(...(await rasterMarks(doc, getDocument)));
+  if (getDocument) items.push(...(await rasterMarks(doc, getDocument, pictures)));
 
   const signed = isSigned(doc);
   return {
@@ -293,7 +298,8 @@ const CHECK_PIXELS = 2e6;
 const BILEVEL = ["/JBIG2Decode", "/CCITTFaxDecode"];
 
 // Page-sized pictures with a mark painted into their pixels.
-async function rasterMarks(doc, getDocument) {
+// `pictures`: where the scan above saw each picture drawn
+async function rasterMarks(doc, getDocument, pictures) {
   const found = new Map(); // image key -> item
   for (const i of doc.getPages().keys()) {
     for (const [, xo, W, H] of pagePictures(doc, i)) {
@@ -338,7 +344,8 @@ async function rasterMarks(doc, getDocument) {
     // outline the changed areas where the picture is drawn on each page
     const regions = {};
     for (const i of it.pages) {
-      const draw = pictureBox(doc, i, it.key);
+      const p = pictures.get(it.key);
+      const draw = (p?.solid.regions[i] ?? p?.faint.regions[i])?.[0] ?? pictureBox(doc, i, it.key);
       if (draw) for (const t of it.tiles) regions[i] = [...(regions[i] ?? []), { left: draw.left + t.x0 * (draw.right - draw.left), right: draw.left + t.x1 * (draw.right - draw.left), top: draw.top - t.y0 * (draw.top - draw.bottom), bottom: draw.top - t.y1 * (draw.top - draw.bottom) }];
     }
     items.push({ kind: it.kind, label: it.label, confidence: it.confidence, pages: it.pages, regions, unreliable: it.unreliable, spec: { kind: "raster", key: it.key, pages: [...it.pages] } });

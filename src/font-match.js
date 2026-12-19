@@ -158,7 +158,11 @@ export async function matchFonts(canvas, lines) {
     .map((_, i) => i)
     .sort((a, b) => lines[b].text.length - lines[a].text.length)
     .slice(0, SAMPLE);
+  const pause = () => new Promise((ok) => setTimeout(ok, 0)); // ~1s a page: let the screen move between lines
   for (const i of sample) {
+    // one vote per line: a family past half can't be overtaken
+    if (Math.max(...[...tally.values()].map((t) => t.votes)) * 2 > sample.length) break;
+    await pause();
     const best = families.map((fam) => top(fits(i, fam))); // shape, either weight
     best.forEach((r) => (tally.get(r.font.family).total += r.sharp));
     tally.get(top(best).font.family).votes += 1;
@@ -166,5 +170,10 @@ export async function matchFonts(canvas, lines) {
   const [family] = [...tally].reduce((a, b) =>
     b[1].votes > a[1].votes || (b[1].votes === a[1].votes && b[1].total > a[1].total) ? b : a,
   );
-  return lines.map((_, i) => pick(fits(i, family)));
+  const out = [];
+  for (const i of lines.keys()) {
+    if (i % 8 === 7) await pause();
+    out.push(pick(fits(i, family)));
+  }
+  return out;
 }
