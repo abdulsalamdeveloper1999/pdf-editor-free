@@ -1491,7 +1491,10 @@ export default function App() {
             removed={removedMarks}
             focus={focusMark}
             onFocus={showMark}
-            onRemove={removeMarks}
+            onRemove={(list) => {
+              if (compact) setMarksOpen(false); // the sheet covers the progress bar and toast on phones
+              removeMarks(list);
+            }}
             before={before}
             onBefore={setBefore}
             onTap={() => {
