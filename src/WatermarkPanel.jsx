@@ -23,6 +23,7 @@ export default function WatermarkPanel({ scan, working, removed, tapped, focus, 
   const open = scan.items.filter((it) => !removed.has(it.id));
   const removable = open.filter((it) => !it.unreliable && !it.oneByOne);
   const done = scan.items.length - open.length + tapped;
+  const logos = scan.items.filter((it) => it.oneByOne).length; // the banner leaves these out
   return (
     <aside className="panel marks" aria-label="Watermarks">
       <section>
@@ -47,6 +48,7 @@ export default function WatermarkPanel({ scan, working, removed, tapped, focus, 
         {scan.state === "done" && scan.items.length > 0 && (
           <p className="note" role="status">
             Scan finished: {scan.items.length} found
+            {logos > 0 && ` (${logos} could be ${logos === 1 ? "a logo" : "logos"})`}
           </p>
         )}
         {scan.state === "done" && !scan.items.length && (

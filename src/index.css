@@ -103,12 +103,17 @@ button[aria-expanded=true] { color: var(--accent); background: var(--accent-soft
 .launch button.icon-only { position: absolute; right: 12px; }
 @media (prefers-color-scheme: dark) { .notice.launch { color: #abe8de; background: #133a37; } }
 .toast { background: #0b7a75; color: #fff; }
-/* the one message area: a Reset zoom pill and at most one message, side by side */
+/* the one message area: a Reset zoom pill and at most one message, side by side, and a tool bar below */
 .float {
   position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%); z-index: 20;
   display: flex; align-items: center; gap: 8px; width: max-content; max-width: 95%;
 }
 .toast.danger { background: var(--danger); }
+/* Find's and a picked watermark's controls: a row of their own under any message */
+.float { flex-wrap: wrap; justify-content: center; }
+.float > .tool-bar { order: 1; flex: 1 0 100%; width: min(420px, 92vw); padding: 6px 6px 6px 14px; gap: 8px; }
+.tool-bar > span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.find-bar > span { text-align: center; font-variant-numeric: tabular-nums; }
 .reset-zoom { flex: none; border-radius: 999px; background: var(--chrome); box-shadow: 0 4px 16px rgb(0 0 0 / 22%); }
 .toast {
   display: flex; align-items: center; gap: 14px; padding: 10px 10px 10px 16px; border-radius: 10px;
