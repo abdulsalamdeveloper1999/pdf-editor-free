@@ -12,7 +12,7 @@ import { clearSession, loadSession, saveSession } from "./session";
 import { applyPastes } from "./paste";
 import { NOTE, applyAdditions, corners, onPage } from "./additions";
 import { appendPdf, arrangePages } from "./pages";
-import { encryptPdf } from "./encrypt";
+import { decryptPdf, encryptPdf } from "./encrypt";
 import { mergeOcr, needsOcr, ocrMatchBoxes } from "./ocr";
 import { ocrPage } from "./ocr-worker";
 import { fontBytes } from "./font-match";
@@ -238,6 +238,16 @@ export default function App() {
     if (resume && !pages.length && !confirm(`Opening another PDF will replace your saved session for "${resume.name}". Continue?`)) return;
     load(new Uint8Array(await file.arrayBuffer()), plainName(file.name), null, tool);
   };
+  // Typed text is kept when it loses focus, but iOS doesn't take focus off it
+  // when a button is tapped: a tap anywhere else ends the typing first.
+  useEffect(() => {
+    const end = (e) => {
+      const a = document.activeElement;
+      if (a?.isContentEditable && !a.contains(e.target)) a.blur();
+    };
+    document.addEventListener("pointerdown", end, true);
+    return () => document.removeEventListener("pointerdown", end, true);
+  }, []);
   const openRef = useRef(open);
   openRef.current = open;
   useEffect(() => onOpenedFile((f) => openRef.current(f)), []);
@@ -256,8 +266,8 @@ export default function App() {
   async function load(bytes, fileName, now, tool = null) {
     setStatus("Loading…");
     const seq = ++opened.current;
+    const copy = bytes.slice(); // pdf.js takes over `bytes`
     try {
-      const copy = bytes.slice(); // pdf.js takes over `bytes`
       const task = getDocument({ data: bytes });
       const pdf = await task.promise;
       const out = [];
@@ -302,7 +312,31 @@ export default function App() {
         setStatus(`${pdf.numPages} page${pdf.numPages > 1 ? "s" : ""}, ${scanned} scanned (read with OCR)`);
     } catch (err) {
       if (seq !== opened.current) return;
+      try {
+        const open = err.name === "PasswordException" && (await unlock(copy, fileName));
+        if (open) return load(open, fileName, now, tool);
+        if (open === null) return setStatus("");
+      } catch (e) {
+        err = e;
+      }
       setStatus(`Could not open this PDF — ${err.message}`);
+    }
+  }
+
+  // A password-protected PDF, unlocked with the password the user types; null
+  // if they cancel.
+  async function unlock(bytes, fileName) {
+    let ask = `"${fileName}" is password protected. Enter its password to open it.`;
+    for (;;) {
+      const pw = prompt(ask);
+      if (pw === null) return null;
+      try {
+        return await decryptPdf(bytes, pw);
+      } catch (e) {
+        if (e.code === "unsupported") throw Error("this kind of password protection isn't supported yet");
+        if (e.code !== "badPassword") throw e;
+        ask = "Wrong password. Try again.";
+      }
     }
   }
 
@@ -336,7 +370,16 @@ export default function App() {
     const seq = opened.current;
     try {
       setStatus(`Adding ${file.name}…`);
-      const bytes = await appendPdf(original.current, new Uint8Array(await file.arrayBuffer()));
+      let more = new Uint8Array(await file.arrayBuffer());
+      let bytes;
+      try {
+        bytes = await appendPdf(original.current, more);
+      } catch (err) {
+        if (!/is encrypted/.test(err.message)) throw err; // pdf-lib's error for a locked file
+        more = await unlock(more, file.name);
+        if (!more) return setStatus("");
+        bytes = await appendPdf(original.current, more);
+      }
       const task = getDocument({ data: bytes.slice() });
       const pdf = await task.promise;
       const proxies = [];
@@ -412,7 +455,8 @@ export default function App() {
     if (!marksOpen && !compact) setBefore(false);
   }, [marksOpen, compact]);
   const removedMarks = new Set(watermarks.filter((w) => w.id).map((w) => w.id));
-  const pendingMarks = scan.items.filter((it) => !removedMarks.has(it.id));
+  // a likely logo that Remove all leaves doesn't keep the banner up
+  const bannerMarks = scan.items.filter((it) => !removedMarks.has(it.id) && !it.oneByOne);
   const focused = scan.items.find((it) => it.id === focusMark);
   // a tap on the page must not open a slanted watermark copy for editing;
   // the banner removes them, level text with the same words stays editable
@@ -536,8 +580,8 @@ export default function App() {
     const vp = vpOf(pageIndex);
     const rot = (pages[pageIndex].page.rotate + rotOf(pageIndex)) % 360; // so it reads upright here
     const [cx, cy] = vp.convertToPdfPoint(vx, vy);
+    if (mode === "watermark") return pickWatermark(pageIndex, cx, cy); // a miss keeps the mode, to try again
     setMode(null);
-    if (mode === "watermark") return pickWatermark(pageIndex, cx, cy);
     if (mode === "addtext") {
       const [x, y] = vp.convertToPdfPoint(vx, vy + ADD_SIZE * vp.scale); // click = top-left
       setDraft({ kind: "text", pageIndex, x, y, size: ADD_SIZE, color: ADD_COLOR, rot });
@@ -560,6 +604,7 @@ export default function App() {
       const cut = [];
       const n = removeWatermark(await PDFDocument.load(await currentBytes()), pageIndex, x, y, cut);
       if (!n) return removeImageMarks([pageIndex], true);
+      setMode(null);
       const entry = { pageIndex, x, y, cut };
       change((d) => ({ ...d, watermarks: [...d.watermarks, entry] }));
       setStatus("");
@@ -585,8 +630,9 @@ export default function App() {
       }
       if (!hit.length) {
         setWorking(null);
-        return setStatus(clicked ? "No watermark there — click right on one of its letters" : "No watermark found in the page image");
+        return setStatus(clicked ? `No watermark there — ${matchMedia("(pointer: coarse)").matches ? "tap" : "click"} right on one of its letters` : "No watermark found in the page image");
       }
+      if (clicked) setMode(null);
       const entries = hit.map((pageIndex) => ({ pageIndex, image: true }));
       change((d) => ({ ...d, watermarks: [...d.watermarks, ...entries] }));
       setStatus("");
@@ -902,7 +948,7 @@ export default function App() {
   const fieldCount = Object.keys(fields).length;
   const pagesChanged = order.length !== baseCount.current || order.some((o, k) => o.i !== k || o.rot);
   const changes = changed.length + pastes.length + redactions.length + adds.length + watermarks.length + fieldCount + (pagesChanged ? 1 : 0);
-  const canSave = changes || redactTerms.length || password;
+  const canSave = changes || redactTerms.length || password || draft;
 
   // Auto-save the open file and its edits in this browser, a moment after each change.
   useEffect(() => {
@@ -1074,6 +1120,11 @@ export default function App() {
     observer.observe(main);
     return () => observer.disconnect();
   }, [docId]);
+  // turning the page in view keeps it fitted, unless the user zoomed
+  const turned = order[current - 1]?.rot;
+  useEffect(() => {
+    if (fitted.current && zoomNow.current === fitted.current.z) fitCurrent.current(false);
+  }, [turned]);
   useLayoutEffect(() => {
     if (current > order.length && order.length) setCurrent(order.length);
   }, [order.length, current]);
@@ -1158,8 +1209,8 @@ export default function App() {
         moreRef.current?.close();
         setSelected(null);
         if (t.pick) t.pick();
+        else if (t.id === "watermark") setMarksOpen(true); // tapping a mark on the page starts from the sheet
         else setMode(t.id);
-        if (t.id === "watermark") setMarksOpen(true);
       }}>
       <Icon name={t.icon} /> {t.label}
     </button>
@@ -1349,15 +1400,15 @@ export default function App() {
           <div className="more-grid">
             {TOOLS.filter((t) => !PRIMARY_TOOLS.includes(t.id)).map(toolButton)}
             <button onClick={() => { moreRef.current.close(); setSheet(true); }}><Icon name="lock" />Download options</button>
-            <button disabled={!changes} onClick={() => { moreRef.current.close(); revert(); }}><Icon name="undo" />Revert all</button>
+            <button disabled={!changes} onClick={() => { moreRef.current.close(); if (confirm("Revert all changes? This puts the file back the way it opened.")) revert(); }}><Icon name="undo" />Revert all</button>
           </div>
         </dialog>
       )}
-      {hasPages && !mode && !image && !marksOpen && pendingMarks.length > 0 && skipMark !== docId && (
+      {hasPages && !mode && !image && !marksOpen && bannerMarks.length > 0 && skipMark !== docId && (
         <div className="notice" inert={modalPanel}>
           <Icon name="watermark" />
           <span>
-            {pendingMarks.length} watermark{pendingMarks.length === 1 ? "" : "s"} found
+            {bannerMarks.length} watermark{bannerMarks.length === 1 ? "" : "s"} found
           </span>
           <button className="primary" onClick={() => setMarksOpen(true)}>
             Review
@@ -1390,7 +1441,7 @@ export default function App() {
                 only={order.length === 1}
                 onMove={(d) => movePage(k, k + d)}
                 onTurn={() => setOrder((prev) => prev.map((x, j) => (j === k ? { ...x, rot: (x.rot + 90) % 360 } : x)))}
-                onDelete={() => setOrder((prev) => (prev.length > 1 ? prev.filter((_, j) => j !== k) : prev))}
+                onDelete={() => confirm(`Delete page ${k + 1}?`) && setOrder((prev) => (prev.length > 1 ? prev.filter((_, j) => j !== k) : prev))}
                 onDropPage={(from) => movePage(from, k)}
               />
             ))}
@@ -1480,7 +1531,7 @@ export default function App() {
                   </button>
                 ))}
               </div>
-              <p className="legal"><a href="privacy.html" target="_blank" rel="noreferrer">Privacy</a> · <a href="terms.html" target="_blank" rel="noreferrer">Terms</a></p>
+              <p className="legal"><a href="https://pdfowner.com/privacy" target="_blank" rel="noreferrer">Privacy</a> · <a href="https://pdfowner.com/terms" target="_blank" rel="noreferrer">Terms</a></p>
             </div>
           )}
         </main>
@@ -1498,6 +1549,8 @@ export default function App() {
             }}
             onRestore={(it) => {
               if (compact) setMarksOpen(false);
+              setToast(null); // its Undo would remove the mark again
+              announce.current = null;
               change((d) => ({ ...d, watermarks: d.watermarks.filter((w) => w.id !== it.id) }));
               setWorking({ text: "Updating the pages…" });
             }}
@@ -1587,6 +1640,7 @@ export default function App() {
               <p className="sub">
                 {password ? "The downloaded file will need this password to open." : "Leave empty to download without a password."}
               </p>
+              <button className="primary" disabled={!canSave} onClick={() => { setSheet(false); save(); }}>Download</button>
             </section>
 
             {"showDirectoryPicker" in window && (
