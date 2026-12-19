@@ -25,7 +25,18 @@ function screenBox(vp, pts) {
 
 // Draws a pdf.js page into `ref` at `vp`, sharp on high-density screens.
 // Form fields are left off when `forms` is set: inputs are drawn over them.
-function usePageCanvas(ref, page, vp, forms) {
+// Only pages within a screen or so of view are drawn: iOS blanks pages, or
+// closes the app, once canvases take a few hundred MB.
+function usePageCanvas(ref, page, vp, forms, onDrawn) {
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    const io = new IntersectionObserver((list) => setNear(list.at(-1).isIntersecting), { // the latest, if a fast scroll queued several
+      root: ref.current.closest("main, .thumbs"), // the scroller: a margin only reaches past its own edges
+      rootMargin: "50% 0px",
+    });
+    io.observe(ref.current);
+    return () => io.disconnect();
+  }, [ref]);
   useEffect(() => {
     const shown = ref.current;
     // iOS won't make a canvas over ~16.7M pixels (it stays blank): zoomed in,
@@ -35,6 +46,10 @@ function usePageCanvas(ref, page, vp, forms) {
     // resizing a canvas blanks it, which flashed white on every zoom
     shown.style.width = `${vp.width}px`;
     shown.style.height = `${vp.height}px`;
+    if (!near) {
+      shown.width = shown.height = 0; // its memory goes back
+      return;
+    }
     const canvas = document.createElement("canvas");
     canvas.width = Math.floor(vp.width * dpr);
     canvas.height = Math.floor(vp.height * dpr);
@@ -51,9 +66,13 @@ function usePageCanvas(ref, page, vp, forms) {
         shown.getContext("2d").drawImage(canvas, 0, 0);
       })
       .catch(() => {}) // cancelled on unmount / StrictMode re-run
-      .finally(() => (canvas.width = canvas.height = 0)); // iOS caps total canvas memory
+      .finally(() => {
+        canvas.width = canvas.height = 0; // iOS caps total canvas memory
+        onDrawn?.();
+      });
     return () => task.cancel();
-  }, [ref, page, vp, forms]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a new onDrawn is no reason to redraw
+  }, [ref, page, vp, forms, near]);
 }
 
 // A page preview in the thumbnail strip, with its page tools.
@@ -341,6 +360,7 @@ export default function PdfPage({
   adds,
   draft,
   onDraft,
+  onDrawn,
   selected,
   onSelect,
   onMoveAdd,
@@ -361,7 +381,7 @@ export default function PdfPage({
   };
 
   const vp = useMemo(() => viewport(p.page, scale, rot), [p.page, scale, rot]);
-  usePageCanvas(canvasRef, p.page, vp, p.fields.length > 0);
+  usePageCanvas(canvasRef, p.page, vp, p.fields.length > 0, onDrawn);
   useEffect(() => draftRef.current?.focus(), [draft]);
 
   const boxModes = ["copy", "redact", "highlight"]; // drag a box; the rest are a click
