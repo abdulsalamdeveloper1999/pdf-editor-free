@@ -19,14 +19,14 @@ function pageList(pages) {
   return runs ? `pages ${n[0]}–${n.at(-1)}` : `pages ${n.slice(0, 6).join(", ")}${n.length > 6 ? "…" : ""}`;
 }
 
-export default function WatermarkPanel({ scan, working, removed, focus, onFocus, onRemove, onRestore, before, onBefore, onTap, onClose, Icon, compact }) {
+export default function WatermarkPanel({ scan, working, removed, focus, onFocus, onRemove, onRestore, before, onBefore, onTap, onClose, grab, Icon, compact }) {
   const open = scan.items.filter((it) => !removed.has(it.id));
   const removable = open.filter((it) => !it.unreliable && !it.oneByOne);
   const done = scan.items.length - open.length;
   return (
     <aside className="panel marks" aria-label="Watermarks">
       <section>
-        <h3>
+        <h3 {...grab}>
           Watermarks
           <button className="ghost icon-only sheet-close" autoFocus={compact} onClick={onClose} aria-label="Close">
             <Icon name="close" />
