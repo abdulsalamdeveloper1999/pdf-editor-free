@@ -738,14 +738,21 @@ const filtersOf = (d) => {
  * (image keys, see imageKey) limits it to those pictures. Changes `doc` in
  * place; returns how many pictures were cleaned.
  */
-export async function cleanImageMarks(doc, pageIndex, { getDocument, only = null }) {
+export async function cleanImageMarks(doc, pageIndex, { getDocument, only = null, at = null }) {
   const ctx = doc.context;
   let cleaned = 0;
+  // with `at` (a tap, in page units): only a mark under that point counts
+  const drawn = new Map();
+  if (at) eachStream(doc.getPages()[pageIndex], new Map(), { drop: () => false, onImage: (xo, a) => drawn.has(xo) || drawn.set(xo, a) });
   for (const [ref, xo, W, H] of pagePictures(doc, pageIndex)) {
     if (only && !only.has(imageKey(xo))) continue;
+    const a = at && drawn.get(xo);
+    if (at && !(a && a.left <= at.x && at.x <= a.right && a.bottom <= at.y && at.y <= a.top)) continue;
     const before = await renderImage(ctx, xo, W, H, getDocument);
     const rgba = before.slice();
     if (!cleanImageMark(rgba, W, H)) continue;
+    // ponytail: the picture's box stands for where it is drawn, so a turned or skewed scan maps the tap roughly
+    if (at && !changedNear(before, rgba, W, H, ((at.x - a.left) / (a.right - a.left)) * W, ((a.top - at.y) / (a.top - a.bottom)) * H)) continue;
     const d = xo.dict;
     if (filtersOf(d).some((f) => LOSSY.includes(f)) && !d.has(PDFName.of("SMask"))) { // an opaque SMask takes the lossless path below, mask kept
       ctx.assign(ref, patchedPicture(ctx, ctx.register(xo), before, rgba, W, H));
@@ -762,6 +769,15 @@ export async function cleanImageMarks(doc, pageIndex, { getDocument, only = null
     cleaned++;
   }
   return cleaned;
+}
+
+// Did the cleaning change a pixel within a fingertip (3% of the picture) of px, py?
+function changedNear(before, after, W, H, px, py) {
+  const r = Math.max(4, Math.round(0.03 * Math.max(W, H)));
+  for (let y = Math.max(0, Math.round(py) - r); y <= Math.min(H - 1, Math.round(py) + r); y++)
+    for (let x = Math.max(0, Math.round(px) - r), i = (y * W + x) * 4; x <= Math.min(W - 1, Math.round(px) + r); x++, i += 4)
+      if (before[i] !== after[i] || before[i + 1] !== after[i + 1] || before[i + 2] !== after[i + 2]) return true;
+  return false;
 }
 
 const isGrey = (rgba) => {

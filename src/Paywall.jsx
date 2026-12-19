@@ -52,6 +52,9 @@ export default function Paywall({ onClose, onUnlocked }) {
   return (
     <dialog ref={dlg} className="paywall" onClose={onClose}>
       <h2 tabIndex={-1}>Unlock Pro</h2>
+      <button className="ghost icon-only paywall-close" onClick={() => dlg.current.close()} aria-label="Close">
+        ×
+      </button>
       <p className="lede">
         {launchFree()
           ? "Every Pro feature is free until 8 January. After that, redaction, OCR"
