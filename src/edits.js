@@ -85,7 +85,13 @@ export function editFor(it, page, to) {
 // The bundled font that sets `text` closest to `width` points at `size`.
 // ponytail: width only, so a serif and a sans of the same width tie; read the file's font name if they get mixed up
 const parsed = new Map(); // file -> fontkit font
+const closest = new Map(); // "text|width|size" -> font: every rebuild asks again for the same runs
 async function closestFont(text, width, size, fontBytes) {
+  const key = `${text}|${width}|${size}`;
+  if (!closest.has(key)) closest.set(key, await closestFontNow(text, width, size, fontBytes));
+  return closest.get(key);
+}
+async function closestFontNow(text, width, size, fontBytes) {
   let best = null;
   let gap = Infinity;
   for (const f of FONTS) {
