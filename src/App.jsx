@@ -106,6 +106,7 @@ export default function App() {
   const [hist, setHist] = useState({ past: [], now: EMPTY, future: [] });
   const { edits, pastes, redactions, redactTerms, adds, fields, order, watermarks } = hist.now;
   const [find, setFind] = useState("");
+  const [hit, setHit] = useState(-1); // the Find match last jumped to
   const [replace, setReplace] = useState("");
   const [matchCase, setMatchCase] = useState(false);
   const [status, setStatus] = useState("");
@@ -491,6 +492,7 @@ export default function App() {
 
   // the hits and the 40 pages that mark them follow the typing a moment later, so keys don't wait on them
   const shownFind = useDeferredValue(find);
+  useEffect(() => setHit(-1), [shownFind, matchCase]);
   const matches = useMemo(() => {
     if (!shownFind) return [];
     return allItems
@@ -769,7 +771,8 @@ export default function App() {
     // Copy from what the page shows now (edits, pastes and redactions included).
     const bytes = await currentBytes();
     setClip({ bytes, pageIndex, box });
-    setStatus(tapWords("Region copied — click Paste, then click where it goes"));
+    setMode("paste"); // the next thing is always placing it
+    setStatus(tapWords("Region copied — click where it goes"));
   }
 
   // Drop the clip centred on a viewport point, or move an existing paste there.
@@ -873,6 +876,7 @@ export default function App() {
 
   const jump = (id) => {
     if (compact) setSheet(false);
+    setHit(matches.findIndex((m) => m.it.id === id));
     document
       .getElementById(`t${id}`)
       ?.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -1271,7 +1275,11 @@ export default function App() {
       <Icon name={t.icon} /> {t.label}
     </button>
   );
-  const revert = () => change(() => ({ ...EMPTY, order: Array.from({ length: baseCount.current }, (_, i) => ({ i, rot: 0 })) }));
+  // the way it opened: the download password goes too
+  const revert = () => {
+    setPassword("");
+    change(() => ({ ...EMPTY, order: Array.from({ length: baseCount.current }, (_, i) => ({ i, rot: 0 })) }));
+  };
   const modalPanel = hasPages && compact && (showPages || sheet || marksOpen);
   const pagesButton = (
     <button className="ghost pages-toggle" aria-expanded={showPages} aria-label="Show pages" onClick={() => setShowPages(!showPages)}>
@@ -1295,6 +1303,11 @@ export default function App() {
     </div>
   );
 
+  // a phone steps through Find's hits from a bar, like Safari's, once the sheet is closed
+  const findBar = compact && hasPages && !sheet && !mode && matches.length > 0;
+  const stepHit = (d) => jump(matches[(Math.max(hit, d > 0 ? -1 : 0) + d + matches.length) % matches.length].it.id);
+  // a watermark picked in the sheet: outlined on the page, with its Remove to hand
+  const markBar = compact && hasPages && !marksOpen && focused && !removedMarks.has(focused.id);
   const note = working ? "working" : before && !marksOpen ? "before" : toast ? "toast" : compact && status ? "status" : null;
   // a phone zooms by pinching: once away from the fitted size, one tap fits it again
   const zoomed = compact && hasPages && !modalPanel && fitted.current && Math.abs(zoom - fitted.current.z) > 0.01;
@@ -1767,8 +1780,32 @@ export default function App() {
         </footer>
       )}
       {/* one place for messages: progress, then Before, then the Undo toast, then a phone's status line */}
-      {(note || zoomed) && (
+      {(note || zoomed || findBar || markBar) && (
         <div className="float">
+          {findBar && (
+            <div className="toast tool-bar find-bar" role="group" aria-label="Find">
+              <button className="icon-only" onClick={() => stepHit(-1)} aria-label="Previous match">
+                <Icon name="up" />
+              </button>
+              <button className="icon-only" onClick={() => stepHit(1)} aria-label="Next match">
+                <Icon name="down" />
+              </button>
+              <span>{hit >= 0 ? `${hit + 1} of ${matches.length}` : `${matches.length} found`}</span>
+              <button className="icon-only" onClick={() => setFind("")} aria-label="Close Find">
+                <Icon name="close" />
+              </button>
+            </div>
+          )}
+          {markBar && (
+            <div className="toast tool-bar" role="group" aria-label="Watermark">
+              <span>{focused.label}</span>
+              {!focused.unreliable && <button disabled={!!working} onClick={() => removeMarks([focused])}>Remove this</button>}
+              <button onClick={() => setMarksOpen(true)}>Back</button>
+              <button className="icon-only" onClick={() => setFocusMark(null)} aria-label="Stop showing it">
+                <Icon name="close" />
+              </button>
+            </div>
+          )}
           {zoomed && (
             <button className="reset-zoom" onClick={() => fitCurrent.current(false)}>
               <Icon name="fit" /> Reset zoom
@@ -1871,6 +1908,8 @@ const PATHS = {
   comment: "M4 5h16v11H9l-5 4z",
   lock: "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3",
   close: "M6 6l12 12M18 6L6 18",
+  up: "M6 15l6-6 6 6",
+  down: "M6 9l6 6 6-6",
 };
 function Icon({ name }) {
   return (
