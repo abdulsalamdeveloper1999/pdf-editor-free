@@ -382,6 +382,7 @@ export default function App() {
   // Adds every page of another PDF at the end, one file after another: each
   // starts from the pages the last one left.
   const adding = useRef(Promise.resolve());
+  const stripping = useRef(false); // one watermark removal at a time: the page and the sheet stay live while one runs
   const addPdf = (file) => (adding.current = adding.current.then(() => addPdfNow(file)));
   async function addPdfNow(file) {
     if (!file) return;
@@ -656,13 +657,15 @@ export default function App() {
   // A click on watermark text: it and every run styled like it go, on every
   // page. Tried on the current document first, so a miss says so.
   async function pickWatermark(pageIndex, x, y) {
+    if (stripping.current) return; // a second tap while the first is still removing
+    stripping.current = true;
     const seq = opened.current;
     try {
       setWorking({ text: "Looking for the watermark…" });
       await paint();
       const [{ n, cut }] = (await stripMarks(await currentBytes(), [{ pageIndex, x, y }])).results;
       if (seq !== opened.current) return; // another file was opened meanwhile
-      if (!n) return removeImageMark(pageIndex, { x, y });
+      if (!n) return await removeImageMark(pageIndex, { x, y });
       setMode(null);
       const entry = { pageIndex, x, y, cut };
       change((d) => ({ ...d, watermarks: [...d.watermarks, entry] }));
@@ -672,6 +675,8 @@ export default function App() {
     } catch (err) {
       setWorking(null);
       setStatus(`Could not remove the watermark — ${err.message}`);
+    } finally {
+      stripping.current = false;
     }
   }
   // A watermark baked into the picture tapped at `at` (a scan): painted out of
@@ -702,12 +707,13 @@ export default function App() {
   // signed file, asks first; the user says they may change the document.
   async function removeMarks(list) {
     list = list.filter((it) => !it.unreliable && !removedMarks.has(it.id));
-    if (!list.length) return;
+    if (!list.length || stripping.current) return;
     const risky = list.filter((it) => it.caution);
     if (risky.length || scan.signed) {
       const why = [scan.signed && "This file is digitally signed: removing anything will break the signature.", ...risky.map((it) => `${it.label}: ${it.caution}`)];
       if (!confirm(`${why.filter(Boolean).join("\n\n")}\n\nOnly remove it if you own this document or are allowed to change it. Remove anyway?`)) return;
     }
+    stripping.current = true;
     try {
       setWorking({ text: `Removing ${list.length === 1 ? "watermark" : "watermarks"}…` });
       await paint();
@@ -728,6 +734,8 @@ export default function App() {
     } catch (err) {
       setWorking(null);
       setStatus(`Could not remove the watermark — ${err.message}`);
+    } finally {
+      stripping.current = false;
     }
   }
   // outlines a watermark and brings its first page into view
@@ -1274,9 +1282,8 @@ export default function App() {
       <Icon name={t.icon} /> {t.label}
     </button>
   );
-  // the way it opened: the download password goes too
+  // the way it opened; the download password is a download setting, not an edit, so it stays (Undo could not bring it back)
   const revert = () => {
-    setPassword("");
     change(() => ({ ...EMPTY, order: Array.from({ length: baseCount.current }, (_, i) => ({ i, rot: 0 })) }));
   };
   const modalPanel = hasPages && compact && (showPages || sheet || marksOpen);
