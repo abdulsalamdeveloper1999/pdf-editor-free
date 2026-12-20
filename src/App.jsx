@@ -1089,7 +1089,8 @@ export default function App() {
       const el = m.querySelector(".add.image.selected");
       p = { d: Math.max(1, gap(e.touches)), z: zoomNow.current, floor: minZoomNow.current(), x, y, k: 1, dx: 0, dy: 0, el };
       (el ?? m).dataset.pinch = "1"; // a one-finger drag under it stops (PdfPage)
-      if (!el) m.style.transformOrigin = `${x}px ${y}px`;
+      // the pages scale, not main: scaling main shrank its window too, so a pinch out showed only the crop that was on screen
+      if (!el) for (const c of m.children) c.style.transformOrigin = `${m.scrollLeft + x - c.offsetLeft}px ${m.scrollTop + y - c.offsetTop}px`;
     }
     function move(e) {
       if (!p || e.touches.length !== 2) return;
@@ -1103,7 +1104,7 @@ export default function App() {
       p.k = Math.min(ZOOMS.at(-1), Math.max(p.floor, (p.z * gap(e.touches)) / p.d)) / p.z;
       const [x, y] = mid(e.touches);
       [p.dx, p.dy] = [x - p.x, y - p.y];
-      m.style.transform = `translate(${p.dx}px, ${p.dy}px) scale(${p.k})`;
+      for (const c of m.children) c.style.transform = `translate(${p.dx}px, ${p.dy}px) scale(${p.k})`;
     }
     function end(e) {
       if (!p) return;
@@ -1115,7 +1116,7 @@ export default function App() {
         if (e.type !== "touchcancel" && Math.abs(k - 1) >= 0.01) resizeNow.current(el.dataset.id, k, true);
         return;
       }
-      m.style.transform = "";
+      for (const c of m.children) c.style.transform = c.style.transformOrigin = "";
       if (e.type === "touchcancel") return;
       if (Math.abs(k - 1) < 0.01) return m.scrollBy(-dx, -dy);
       zoomToNow.current(z * k, x, y, dx, dy);
