@@ -1,6 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://pdfowner.com/</loc></url>
+  <url><loc>https://pdfowner.com/edit-pdf-text</loc></url>
+  <url><loc>https://pdfowner.com/sign-pdf</loc></url>
+  <url><loc>https://pdfowner.com/fill-pdf-form</loc></url>
+  <url><loc>https://pdfowner.com/merge-pdf</loc></url>
+  <url><loc>https://pdfowner.com/rotate-pdf-pages</loc></url>
+  <url><loc>https://pdfowner.com/remove-pdf-watermark</loc></url>
+  <url><loc>https://pdfowner.com/redact-pdf</loc></url>
+  <url><loc>https://pdfowner.com/password-protect-pdf</loc></url>
+  <url><loc>https://pdfowner.com/edit-scanned-pdf</loc></url>
   <url><loc>https://pdfowner.com/privacy</loc></url>
   <url><loc>https://pdfowner.com/terms</loc></url>
 </urlset>
